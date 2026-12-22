@@ -1,0 +1,29 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "ClawkuGraphicsToolset",
+	"Description": "Direct graphics construction for agents: meshes from raw buffers, measured bevelled parts with metre UVs, static mesh assets and instancing with per-instance material data.",
+	"Category": "Other",
+	"EditorOnly": true,
+	"CreatedBy": "Clawku",
+	"CanContainContent": true,
+	"IsExperimentalVersion": true,
+	"EnabledByDefault": false,
+	"Installed": false,
+	"Modules": [],
+	"Plugins": [
+		{
+			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "GeometryScripting",
+			"Enabled": true
+		},
+		{
+			"Name": "PythonScriptPlugin",
+			"Enabled": true
+		}
+	]
+}
