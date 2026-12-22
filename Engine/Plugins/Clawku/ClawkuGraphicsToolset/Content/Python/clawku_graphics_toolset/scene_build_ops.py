@@ -181,8 +181,10 @@ def masters():
 
 
 def _texture(file_path, linear):
-    """A picture file as a Texture2D asset (imported once, named by its file)."""
-    name = 'T_' + ''.join(c if c.isalnum() else '_' for c in os.path.splitext(os.path.basename(file_path))[0])
+    """A picture file as a Texture2D asset, imported once. Named by its file AND its folder: Studio keeps every texture
+    set in a folder named by its content key, and many sets hold a file of the same name (concrete_albedo.png)."""
+    clean = lambda s: ''.join(c if c.isalnum() else '_' for c in s)
+    name = 'T_' + clean(os.path.splitext(os.path.basename(file_path))[0]) + '_' + clean(os.path.basename(os.path.dirname(file_path)))[-12:]
     path = f'{ROOT}/Textures/{name}'
     if EAL.does_asset_exist(path):
         return unreal.load_asset(path)
@@ -294,7 +296,7 @@ def _lighting(rig, folder, base, scene_name, notes):
         s.set_editor_property('override_' + key, True)
         s.set_editor_property(key, value)
     put('auto_exposure_method', unreal.AutoExposureMethod.AEM_MANUAL)
-    put('auto_exposure_bias', float(rig.get('exposure_ev', 0.0)))
+    put('auto_exposure_bias', float(rig.get('exposure_ev', 0.0)) + float(rig.get('unreal_exposure_offset_ev', 0.4)))
     put('auto_exposure_apply_physical_camera_exposure', False)
     glow = rig.get('glow') or {}
     put('bloom_intensity', float(glow.get('intensity', 0.0)))
@@ -423,7 +425,7 @@ def build(spec):
                 lc = lamp.light_component
                 lc.set_mobility(unreal.ComponentMobility.MOVABLE)
                 lc.set_editor_property('intensity_units', unreal.LightUnits.CANDELAS)
-                lc.set_intensity(float(l.get('energy', 1.0)) * float(spec.get('lamp_candela_per_energy', 18.0)))
+                lc.set_intensity(float(l.get('energy', 1.0)) * float(spec.get('lamp_candela_per_energy', 36.0)))
                 lc.set_light_color(_color(l['color']))
                 lc.set_attenuation_radius(float(l.get('range', 6.0)) * 100.0)
                 lc.set_cast_shadows(bool(l.get('shadow', False)))
@@ -496,6 +498,12 @@ def _debug_post(view, far_cm):
 def _scene_instances(scene_name):
     folder = f'{ROOT}/Scenes/{scene_name}/Materials'
     return [unreal.load_asset(p.split('.')[0]) for p in EAL.list_assets(folder, False, False)]
+
+
+def _method():
+    """What actually lights the picture, read from the running engine."""
+    gi = unreal.SystemLibrary.get_console_variable_string_value('r.DynamicGlobalIlluminationMethod')
+    return 'deferred, ' + {'0': 'no bounced light', '1': 'Lumen', '2': 'screen-space bounce'}.get(str(gi), 'method ' + str(gi))
 
 
 def capture(req):
@@ -595,7 +603,7 @@ def capture(req):
             samples.sort()
             timing = {'what': 'one offscreen capture, drawn and read back (not a game frame)', 'frames': len(samples),
                       'median_ms': round(samples[len(samples) // 2], 2), 'min_ms': round(samples[0], 2), 'max_ms': round(samples[-1], 2)}
-        return {'out': out, 'view': view, 'isolate': isolate, 'isolated_components': shown, 'method': 'deferred (Lumen)', 'width': w, 'height': h,
+        return {'out': out, 'view': view, 'isolate': isolate, 'isolated_components': shown, 'method': _method(), 'width': w, 'height': h,
                 'engine': unreal.SystemLibrary.get_engine_version(), 'adapter': 'SceneCapture2D offscreen', 'passes': passes,
                 'camera': {'location': [loc.x, loc.y, loc.z], 'rotation': [rot.roll, rot.pitch, rot.yaw]},
                 'wall_seconds': round(warm_ms / 1000.0, 2), 'timing': timing, 'export_ms': round((time.time() - t1) * 1000.0, 1)}
