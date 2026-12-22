@@ -63,6 +63,11 @@ albedo *= lerp(1.0, 0.45, max(puddle, Wet * 0.35 * smoothstep(0.6, 1.0, n.y)));
 rough = lerp(rough, 0.32, Wet * 0.75 * smoothstep(0.6, 1.0, n.y));
 rough = lerp(rough, 0.05, puddle);
 wn = normalize(lerp(wn, n, step(0.5, puddle) * puddle));
+// Folded paper: the mesh marks its fold lines in the second UV (x 1 on an edge, y 1 on the sheet's border).
+float fold = smoothstep(0.0, 1.0, FoldUV.x) * Crease;
+albedo *= lerp(1.0, 0.7, fold * (1.0 - FoldUV.y));
+albedo = lerp(albedo, min(albedo * 1.15, float3(1.0, 1.0, 1.0)), fold * FoldUV.y * 0.6);
+rough = min(1.0, rough + 0.12 * fold);
 float3 glow = Emission * EmissionEnergy;
 float3 lamp = lerp(lerp(float3(0.75, 0.9, 1.0), float3(1.0, 0.62, 0.3), C2), Tint * 1.4, C3);
 glow *= lerp(float3(1.0, 1.0, 1.0), C1 * lamp, step(0.5, UseInstanceGlow));

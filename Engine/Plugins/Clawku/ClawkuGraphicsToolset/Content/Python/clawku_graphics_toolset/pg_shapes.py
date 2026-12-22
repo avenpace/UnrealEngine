@@ -179,9 +179,24 @@ def pane(size):
     return b
 
 
+def mesh(spec):
+    """Plain triangles from the plan (a folded sheet): three vertices each with normals, UV in metres and a second UV
+    (x: 1 on an edge, 0 in the face; y: 1 on the sheet's border)."""
+    size = [float(x) for x in spec["size"]]
+    b = Buffers([s / 2.0 for s in size])
+    v, n, u, u2 = spec["vertices"], spec["normals"], spec["uv"], spec["uv2"]
+    for t in range(len(v) // 9):
+        ids = (t * 3, t * 3 + 1, t * 3 + 2)
+        b.tri([v[i * 3:i * 3 + 3] for i in ids], [n[i * 3:i * 3 + 3] for i in ids], [tuple(u[i * 2:i * 2 + 2]) for i in ids],
+              [tuple(u2[i * 2:i * 2 + 2]) for i in ids])
+    return b
+
+
 def part(spec):
     """The buffers of one plan part: {"shape": "box"|"cyl"|"pane", "size": [x, y, z], "bevel", "segments", "sides"}."""
     kind, size = str(spec.get("shape", "box")), [float(x) for x in spec["size"]]
+    if kind == "mesh":
+        return mesh(spec)
     if kind == "cyl":
         return cyl(size, float(spec.get("bevel", 0.0)), int(spec.get("sides", 12)))
     if kind == "pane":

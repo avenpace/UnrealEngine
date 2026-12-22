@@ -21,7 +21,8 @@ from clawku_graphics_toolset import pg_materials, pg_shaders, pg_shapes
 
 ROOT = '/Game/Clawku/Procgen'
 TAG = 'clawku_procgen'
-MESH_VERSION = 1
+MESH_VERSION = 2
+IMPORT_YAW = 0.0            # turn that brings an imported model's own front to the plan's front (+Z)
 VIEWS = ('final', 'clay', 'wireframe', 'uv', 'normals', 'depth', 'albedo', 'roughness', 'lighting')
 
 EAL = unreal.EditorAssetLibrary
@@ -87,16 +88,42 @@ def _spawn(cls, label, folder, location=None, rotation=None):
 
 
 # ------------------------------------------------------------------ meshes
+def _buffers(b):
+    buffers = unreal.GeometryScriptSimpleMeshBuffers()
+    buffers.vertices = [unreal.Vector(*p) for p in b.positions]
+    buffers.normals = [unreal.Vector(*n) for n in b.normals]
+    buffers.uv0 = [unreal.Vector2D(u, v) for u, v in b.uv0]
+    if b.uv1:
+        buffers.uv1 = [unreal.Vector2D(u, v) for u, v in b.uv1]
+    buffers.triangles = [unreal.IntVector(b.indices[i], b.indices[i + 1], b.indices[i + 2]) for i in range(0, len(b.indices), 3)]
+    return buffers
+
+
+def _plain(part):
+    """The part as its distant stand-in (no bevel, half the sides), or None when it is already that plain."""
+    shape, bevel = part.get('shape', 'box'), float(part.get('bevel') or 0.0)
+    if int(part.get('tier', 1)) >= 2:
+        return None
+    if shape == 'box' and bevel > 0.0:
+        return {**part, 'bevel': 0.0, 'segments': 0}
+    if shape == 'cyl' and (bevel > 0.0 or int(part.get('sides') or 12) > 8):
+        return {**part, 'bevel': 0.0, 'sides': max(6, int(part.get('sides') or 12) // 2)}
+    return None
+
+
 class _Meshes:
     def __init__(self):
         self.scratch = unreal.DynamicMesh()
-        self.made = self.reused = 0
+        self.made = self.reused = self.lods = 0
         self.uv = {'scale_min': 1e9, 'scale_max': 0.0, 'degenerate': 0, 'triangles': 0}
         self.cache = {}
 
     def get(self, part):
         """(StaticMesh, triangles) for one plan part; the asset is named by what shapes it, so it is made once."""
         shape = {k: part.get(k) for k in ('shape', 'size', 'bevel', 'segments', 'sides')}
+        if part.get('shape') == 'mesh':
+            shape['data'] = hashlib.sha256(json.dumps([part['vertices'], part['uv2']]).encode()).hexdigest()
+        shape['plain'] = _plain(part) is not None
         key = hashlib.sha256(json.dumps([MESH_VERSION, shape], sort_keys=True).encode()).hexdigest()[:16]
         if key in self.cache:
             return self.cache[key]
@@ -111,15 +138,8 @@ class _Meshes:
             asset = unreal.load_asset(path)
             self.reused += 1
         else:
-            buffers = unreal.GeometryScriptSimpleMeshBuffers()
-            buffers.vertices = [unreal.Vector(*p) for p in b.positions]
-            buffers.normals = [unreal.Vector(*n) for n in b.normals]
-            buffers.uv0 = [unreal.Vector2D(u, v) for u, v in b.uv0]
-            if b.uv1:
-                buffers.uv1 = [unreal.Vector2D(u, v) for u, v in b.uv1]
-            buffers.triangles = [unreal.IntVector(b.indices[i], b.indices[i + 1], b.indices[i + 2]) for i in range(0, len(b.indices), 3)]
             self.scratch.reset()
-            unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(self.scratch, buffers)
+            unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(self.scratch, _buffers(b))
             options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
             options.enable_recompute_normals = False
             options.enable_recompute_tangents = True
@@ -129,18 +149,34 @@ class _Meshes:
             if outcome != unreal.GeometryScriptOutcomePins.SUCCESS or asset is None:
                 raise RuntimeError(f'could not create {path}')
             self.made += 1
+            plain = _plain(part)
+            if plain is not None:
+                # A second level of detail in the same asset: the part without bevels, with half the sides. The
+                # engine picks it per instance by size on screen.
+                pb = pg_shapes.part(plain)
+                asset.set_num_source_models(2)
+                self.scratch.reset()
+                unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(self.scratch, _buffers(pb))
+                copy = unreal.GeometryScriptCopyMeshToAssetOptions()
+                copy.enable_recompute_normals = False
+                copy.enable_recompute_tangents = True
+                copy.emit_transaction = False
+                lod = unreal.GeometryScriptMeshWriteLOD()
+                lod.lod_index = 1
+                unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(self.scratch, asset, copy, lod)
+                self.lods += 1
         self.cache[key] = (asset, b.triangles)
         return self.cache[key]
 
 
 # ------------------------------------------------------------------ materials
 def _surface_inputs():
-    inputs = [('P', 'WorldPosition'), ('N', 'VertexNormalWS'), ('UV', 'TexCoord0'), ('Tint', ('instance3', 0, (1, 1, 1))),
+    inputs = [('P', 'WorldPosition'), ('N', 'VertexNormalWS'), ('UV', 'TexCoord0'), ('FoldUV', 'TexCoord1'), ('Tint', ('instance3', 0, (1, 1, 1))),
               ('C0', ('instance', 3, 0)), ('C1', ('instance', 4, 0)), ('C2', ('instance', 5, 0)), ('C3', ('instance', 6, 0)),
               ('BaseColor', ('color', 'BaseColor', (0.6, 0.6, 0.6))), ('WearTone', ('color', 'WearTone', (0.2, 0.18, 0.15))),
               ('Emission', ('color', 'Emission', (0, 0, 0)))]
     for name, default in (('Roughness', 0.8), ('Metallic', 0), ('NormalStrength', 1), ('TileM', 2), ('DampHeight', 1.6), ('Damp', 0),
-                          ('Streaks', 0), ('Dirt', 0), ('Wet', 0), ('EmissionEnergy', 0), ('UseMaps', 0), ('UseInstanceGlow', 0), ('DebugView', 0)):
+                          ('Streaks', 0), ('Dirt', 0), ('Wet', 0), ('Crease', 0), ('EmissionEnergy', 0), ('UseMaps', 0), ('UseInstanceGlow', 0), ('DebugView', 0)):
         inputs.append((name, ('scalar', name, default)))
     return inputs + [(name, ('texture', name)) for name in ('AlbedoTex', 'NormalTex', 'OrmTex')]
 
@@ -201,7 +237,7 @@ def _texture(file_path, linear):
     return tex
 
 
-SCALARS = ('roughness', 'metallic', 'normal_strength', 'tile_m', 'damp_height', 'damp', 'streaks', 'dirt', 'wet', 'emission_energy',
+SCALARS = ('roughness', 'metallic', 'normal_strength', 'tile_m', 'damp_height', 'damp', 'streaks', 'dirt', 'wet', 'crease', 'emission_energy',
            'room_depth', 'energy')
 COLORS = ('base_color', 'wear_tone', 'emission', 'sky_top', 'sky_horizon', 'glass_tint')
 FLAGS = ('use_instance_glow', 'curtains', 'outside_view')
@@ -266,7 +302,7 @@ def _lighting(rig, folder, base, scene_name, notes):
     # renderer's own real-time gathering is skipped for scene captures, which is what draws our pictures.
     slc.set_editor_property('real_time_capture', False)
     slc.set_editor_property('sky_distance_threshold', 1000000.0)
-    slc.set_intensity(float(amb.get('energy', 0.5)) * float(rig.get('sky_light_per_ambient', 5.0)))
+    slc.set_intensity(float(amb.get('energy', 0.5)) * float(rig.get('sky_light_per_ambient', 8.0)))
     for name, shadows in (('key', True), ('fill', False), ('rim', False)):
         d = rig.get(name)
         if not isinstance(d, dict):
@@ -388,6 +424,8 @@ def build(spec):
             comp.set_num_custom_data_floats(7)
             comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
             comp.component_tags = ['slot:' + str(part.get('slot')), 'part:' + str(key), 'tier:' + str(part.get('tier', 1))]
+            if (spec.get('materials') or {}).get(part.get('slot'), {}).get('shader') == 'sheet':
+                comp.set_cast_shadow(False)                # a picture (a sign's face, a window's view) is not a wall: light passes
             tier = int(part.get('tier', 1))
             if tier == 1:
                 comp.set_cull_distances(0, int(float(lod.get('medium_end_m', 150.0)) * 100))
@@ -431,6 +469,7 @@ def build(spec):
                 lc.set_cast_shadows(bool(l.get('shadow', False)))
                 counts['lights'] += 1
         counts['assets'] += 1
+    counts['imports'] = _imports(spec.get('imports') or [], folder, notes, counts)
     timing['meshes_s'], timing['instances_s'] = round(t_mesh, 2), round(t_inst, 2)
     unreal.SystemLibrary.execute_console_command(_world(), 'r.SkylightRecapture')
     t = time.time()
@@ -441,9 +480,101 @@ def build(spec):
         uv['scale_min'] = 0.0
     _cap['sky_for'] = None
     return {'scene': level, 'engine': unreal.SystemLibrary.get_engine_version(), 'counts': counts, 'uv': uv, 'notes': notes,
-            'meshes_made': meshes.made, 'meshes_reused': meshes.reused, 'textures': textures, 'cleared_actors': cleared,
+            'meshes_made': meshes.made, 'meshes_reused': meshes.reused, 'meshes_with_stand_in': meshes.lods, 'textures': textures, 'cleared_actors': cleared,
             'materials': {k: v.get_path_name().split('.')[0] for k, v in mats.items()}, 'timing': timing,
             'seconds': round(time.time() - t0, 2)}
+
+
+_prop = {}
+
+
+def _prop_master():
+    """The material of a model that brings its own picture: the picture as its colour, one roughness."""
+    if 'm' not in _prop:
+        _prop['m'], _ = pg_materials.make_material(f'{ROOT}/Materials', 'M_PgProp', 'Rough = Roughness;\nreturn lerp(float3(1.0, 1.0, 1.0), Texture2DSample(PropTex, PropTexSampler, UV).rgb, UseTex) * Tint;',
+                                                [('UV', 'TexCoord0'), ('Roughness', ('scalar', 'Roughness', 0.7)), ('UseTex', ('scalar', 'UseTex', 0.0)),
+                                                 ('Tint', ('color', 'Tint', (1, 1, 1))), ('PropTex', ('texture', 'PropTex'))],
+                                                'float3', [('Rough', 'float1')], {'': 'BaseColor', 'Rough': 'Roughness'}, {})
+    return _prop['m']
+
+
+def _imports(items, folder, notes, counts):
+    """Models that already exist, stood in place: [{id, model (a file), h_cm or len_cm, at [x, y, z] m, yaw, collision}].
+    Each is imported once by the engine's own importer, sized by its recorded height (or its longest side on the
+    floor) and stands with the middle of its base on `at`."""
+    made = 0
+    for item in items:
+        src = str(item.get('model', ''))
+        if not os.path.isfile(src):
+            notes.append(f"import {item.get('id')}: {src} does not exist")
+            continue
+        if not item.get('pieces'):
+            notes.append(f"import {item.get('id')}: no mesh buffers were sent for {os.path.basename(src)}")
+            continue
+        meshes, skins = [], []
+        for n_, piece in enumerate(item['pieces']):
+            path = f"{ROOT}/Imports/SM_{item['key']}_{n_}"
+            if EAL.does_asset_exist(path):
+                mesh = unreal.load_asset(path)
+            else:
+                with open(piece['buffers'], 'r', encoding='utf-8') as fh:
+                    raw = json.load(fh)
+                v, nn, uv, idx = raw['vertices'], raw['normals'], raw['uv'], raw['indices']
+                b = pg_shapes.Buffers([0.0, 0.0, 0.0])
+                for t_ in range(len(idx) // 3):
+                    ids = idx[t_ * 3:t_ * 3 + 3]
+                    b.tri([v[i * 3:i * 3 + 3] for i in ids], [nn[i * 3:i * 3 + 3] for i in ids], [tuple(uv[i * 2:i * 2 + 2]) for i in ids])
+                dyn = unreal.DynamicMesh()
+                unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(dyn, _buffers(b))
+                options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
+                options.enable_recompute_normals = False
+                options.enable_recompute_tangents = True
+                options.enable_collision = False
+                options.enable_nanite = False
+                mesh, outcome = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(dyn, path, options)
+                if outcome != unreal.GeometryScriptOutcomePins.SUCCESS or mesh is None:
+                    notes.append(f"import {item.get('id')}: the engine could not make piece {n_}")
+                    continue
+            has = bool(piece.get('albedo')) and os.path.isfile(str(piece['albedo']))
+            meshes.append(mesh)
+            skins.append(pg_materials.instance(f'{ROOT}/Imports/Materials', f"MI_{item['key']}_{n_}", _prop_master(),
+                                               {'Roughness': float(piece.get('roughness', 0.7)), 'UseTex': 1.0 if has else 0.0},
+                                               {'Tint': piece.get('color', [1, 1, 1])}, {'PropTex': _texture(piece['albedo'], linear=False)} if has else {}))
+        if not meshes:
+            continue
+        lo, hi = [1e18] * 3, [-1e18] * 3
+        for m in meshes:
+            b = m.get_bounding_box()
+            for i, (a_, b_) in enumerate(((b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z))):
+                lo[i], hi[i] = min(lo[i], a_), max(hi[i], b_)
+        size = [hi[i] - lo[i] for i in range(3)]
+        k = 1.0
+        if item.get('h_cm'):
+            k = float(item['h_cm']) / max(size[2], 1e-4)
+        elif item.get('len_cm'):
+            k = float(item['len_cm']) / max(size[0], size[1], 1e-4)
+        at = [float(x) for x in item.get('at', [0, 0, 0])]
+        rot = _rotator(float(item.get('yaw', 0.0)) + float(item.get('model_yaw', IMPORT_YAW)), 0.0)
+        base = unreal.Vector((lo[0] + hi[0]) * 0.5 * k, (lo[1] + hi[1]) * 0.5 * k, lo[2] * k)
+        place = unreal.Vector(at[0] * 100.0, at[2] * 100.0, at[1] * 100.0) - rot.rotate_vector(base) if hasattr(rot, 'rotate_vector') else None
+        if place is None:
+            place = unreal.Vector(at[0] * 100.0, at[2] * 100.0, at[1] * 100.0) - unreal.MathLibrary.greater_greater_vector_rotator(base, rot)
+        for n, m in enumerate(meshes):
+            actor = _spawn(unreal.StaticMeshActor, f"Import_{item['id']}" + (f'_{n}' if n else ''), folder, place, rot)
+            actor.set_actor_scale3d(unreal.Vector(k, k, k))
+            actor.static_mesh_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+            actor.static_mesh_component.set_static_mesh(m)
+            actor.static_mesh_component.set_material(0, skins[n])
+            actor.static_mesh_component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+        if item.get('collision'):
+            body = _spawn(unreal.Actor, f"Import_{item['id']}_Collision", folder)
+            box = _add_component(body, unreal.BoxComponent.static_class())
+            box.set_world_location_and_rotation(unreal.Vector(at[0] * 100.0, at[2] * 100.0, at[1] * 100.0 + size[2] * k * 0.5), rot, False, False)
+            box.set_box_extent(unreal.Vector(size[0] * k * 0.5, size[1] * k * 0.5, size[2] * k * 0.5), False)
+            box.set_collision_profile_name('BlockAll')
+            counts['solids'] += 1
+        made += 1
+    return made
 
 
 # ------------------------------------------------------------------ pictures
