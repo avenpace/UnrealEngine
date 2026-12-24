@@ -116,6 +116,14 @@ def _plain(part):
     return None
 
 
+def _shadow_method(world):
+    """The engine's virtual shadow maps speckle thin close parts that shade themselves (petals, blades) when a
+    picture is a single frame with nothing earlier to smooth it. A rig may ask for plain shadow maps instead
+    ("unreal_shadow_maps": "plain"); the scene's Look volume carries the choice, so it holds after a reload."""
+    plain = any('shadows:plain' in [str(t) for t in a.tags] for a in _actors().get_all_level_actors())
+    unreal.SystemLibrary.execute_console_command(world, 'r.Shadow.Virtual.Enable ' + ('0' if plain else '1'))
+
+
 class _Meshes:
     def __init__(self):
         self.scratch = unreal.DynamicMesh()
@@ -447,6 +455,8 @@ def _lighting(rig, folder, base, scene_name, notes, passes=None, counts=None):
         fc.set_volumetric_fog(bool(fog.get('volumetric', False)))
     pp = _spawn(unreal.PostProcessVolume, 'Look', folder)
     pp.set_editor_property('unbound', True)
+    if rig.get('unreal_shadow_maps') == 'plain':
+        pp.tags = [TAG, 'shadows:plain']
     s = pp.settings
     def put(key, value):
         s.set_editor_property('override_' + key, True)
@@ -624,6 +634,7 @@ def build(spec):
         world = pg_world.build(spec['world'], name, folder, mats, notes)
     timing['meshes_s'], timing['instances_s'] = round(t_mesh, 2), round(t_inst, 2)
     unreal.SystemLibrary.execute_console_command(_world(), 'r.SkylightRecapture')
+    _shadow_method(_world())
     t = time.time()
     unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
     timing['save_s'] = round(time.time() - t, 2)
@@ -872,6 +883,7 @@ def capture(req):
         unreal.AutomationLibrary.finish_loading_before_screenshot()
         if _cap.get('sky_for') != world.get_path_name():
             unreal.SystemLibrary.execute_console_command(world, 'r.SkylightRecapture')      # a freshly loaded level has none
+            _shadow_method(world)
             _cap['sky_for'] = world.get_path_name()
         t0 = time.time()
         passes = max(1, min(int(req.get('passes', 16 if view in ('final', 'lighting', 'clay') else 2)), 64))
