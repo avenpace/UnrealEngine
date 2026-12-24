@@ -194,7 +194,7 @@ def instance(folder, name, parent, scalars, colors, textures):
 PASS_HEAD = """struct ClawkuPass {
 FMaterialPixelParameters Parameters;
 float time; float2 pixel; float4 p0; float4 p1; float4 p2; float4 p3;
-float4 scene_color(float2 u) { return SceneTextureLookup(ViewportUVToSceneTextureUV(saturate(u), 14), 14, false) * View.OneOverPreExposure; }
+float4 scene_color(float2 u) { return SceneTextureLookup(ViewportUVToSceneTextureUV(saturate(u), 14), 14, true) * View.OneOverPreExposure; }
 float scene_depth_m(float2 u) { return SceneTextureLookup(ViewportUVToSceneTextureUV(saturate(u), 1), 1, false).r * 0.01; }
 float3 view_position(float2 u) { float m = scene_depth_m(u); return float3((u.x * 2.0 - 1.0) * m / View.ViewToClip[0][0], (1.0 - u.y * 2.0) * m / View.ViewToClip[1][1], -m); }
 // The world as the scene's plans have it: metres, +Y up (Unreal's X, Z, Y in centimetres).
