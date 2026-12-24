@@ -21,7 +21,7 @@ from clawku_graphics_toolset import pg_materials, pg_shaders, pg_shapes, pg_soli
 
 ROOT = '/Game/Clawku/Procgen'
 TAG = 'clawku_procgen'
-MESH_VERSION = 2
+MESH_VERSION = 3
 IMPORT_YAW = 0.0            # turn that brings an imported model's own front to the plan's front (+Z)
 VIEWS = ('final', 'clay', 'wireframe', 'uv', 'normals', 'depth', 'albedo', 'roughness', 'lighting')
 
@@ -174,6 +174,13 @@ class _Meshes:
                 lod = unreal.GeometryScriptMeshWriteLOD()
                 lod.lod_index = 1
                 unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(self.scratch, asset, copy, lod)
+                # The stand-in takes over where the part is small on screen: its bounding radius seen from about
+                # 45 m (the plan's detail distance). Left to itself the engine swaps far too early, and stones
+                # a few metres from the camera lose their rounded edges.
+                radius = 0.5 * math.sqrt(sum(float(x) ** 2 for x in part['size']))
+                unreal.load_module('StaticMeshEditor')          # its subsystem exists only once the module is in
+                if not unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem).set_lod_screen_sizes(asset, [1.0, max(0.004, min(0.3, radius / 45.0))]):
+                    raise RuntimeError(f'could not set the stand-in distance of {path}')
                 self.lods += 1
         self.cache[key] = (asset, b.triangles)
         return self.cache[key]
