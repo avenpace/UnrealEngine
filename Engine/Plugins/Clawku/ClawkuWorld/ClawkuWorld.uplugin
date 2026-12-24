@@ -1,0 +1,20 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "ClawkuWorld",
+	"Description": "What a built world carries at run time: ground made of voxels that can be dug and filled while the game plays.",
+	"Category": "Other",
+	"CreatedBy": "Clawku",
+	"CanContainContent": false,
+	"IsExperimentalVersion": true,
+	"EnabledByDefault": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "ClawkuWorld",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

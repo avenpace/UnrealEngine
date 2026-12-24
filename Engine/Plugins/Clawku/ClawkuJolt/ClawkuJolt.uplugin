@@ -1,0 +1,20 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "ClawkuJolt",
+	"Description": "Jolt Physics inside the engine: bodies that carry a Jolt body component are simulated by Jolt against the level's static ground (landscape, voxel ground, static meshes).",
+	"Category": "Physics",
+	"CreatedBy": "Clawku",
+	"CanContainContent": false,
+	"IsExperimentalVersion": true,
+	"EnabledByDefault": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "ClawkuJolt",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	]
+}

@@ -17,7 +17,7 @@ import unreal
 
 import toolset_registry
 
-from clawku_graphics_toolset import pg_materials, pg_shaders, pg_shapes
+from clawku_graphics_toolset import pg_materials, pg_shaders, pg_shapes, pg_solids
 
 ROOT = '/Game/Clawku/Procgen'
 TAG = 'clawku_procgen'
@@ -39,6 +39,11 @@ def _world():
 
 def _vec(p):
     return unreal.Vector(float(p[0]) * 100.0, float(p[2]) * 100.0, float(p[1]) * 100.0)
+
+
+def _light(c):
+    """A screen colour (sRGB, as a scene states its colours) as the light a material works in."""
+    return [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in (float(c[0]), float(c[1]), float(c[2]))]
 
 
 def _color(c, a=1.0):
@@ -114,7 +119,8 @@ def _plain(part):
 class _Meshes:
     def __init__(self):
         self.scratch = unreal.DynamicMesh()
-        self.made = self.reused = self.lods = 0
+        self.made = self.reused = self.lods = self.solids = 0
+        self.solid_volume = 0.0
         self.uv = {'scale_min': 1e9, 'scale_max': 0.0, 'degenerate': 0, 'triangles': 0}
         self.cache = {}
 
@@ -123,11 +129,15 @@ class _Meshes:
         shape = {k: part.get(k) for k in ('shape', 'size', 'bevel', 'segments', 'sides')}
         if part.get('shape') == 'mesh':
             shape['data'] = hashlib.sha256(json.dumps([part['vertices'], part['uv2']]).encode()).hexdigest()
+        if part.get('shape') == 'solid':
+            shape['tree'] = part.get('tree')
         shape['plain'] = _plain(part) is not None
         key = hashlib.sha256(json.dumps([MESH_VERSION, shape], sort_keys=True).encode()).hexdigest()[:16]
         if key in self.cache:
             return self.cache[key]
         path = f'{ROOT}/Meshes/SM_{key}'
+        if part.get('shape') == 'solid':
+            return self._solid(part, key, path)
         b = pg_shapes.part(part)
         self.uv['triangles'] += b.triangles
         self.uv['degenerate'] += b.degenerate
@@ -166,6 +176,29 @@ class _Meshes:
                 unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(self.scratch, asset, copy, lod)
                 self.lods += 1
         self.cache[key] = (asset, b.triangles)
+        return self.cache[key]
+
+
+    def _solid(self, part, key, path):
+        """A part cut and joined from simple solids by the engine itself (pg_solids). The measurements are taken
+        again even when the asset exists, so a report always carries them."""
+        mesh, measured = pg_solids.build(part.get('tree') or {})
+        self.solids += 1
+        self.solid_volume += measured['volume_m3']
+        if EAL.does_asset_exist(path):
+            asset = unreal.load_asset(path)
+            self.reused += 1
+        else:
+            options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
+            options.enable_recompute_normals = False
+            options.enable_recompute_tangents = True
+            options.enable_collision = False
+            options.enable_nanite = False
+            asset, outcome = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(mesh, path, options)
+            if outcome != unreal.GeometryScriptOutcomePins.SUCCESS or asset is None:
+                raise RuntimeError(f'could not create {path}')
+            self.made += 1
+        self.cache[key] = (asset, measured['triangles'])
         return self.cache[key]
 
 
@@ -243,10 +276,76 @@ COLORS = ('base_color', 'wear_tone', 'emission', 'sky_top', 'sky_horizon', 'glas
 FLAGS = ('use_instance_glow', 'curtains', 'outside_view')
 
 
-def _slot_materials(scene_name, spec, base):
+def _input(entry):
+    """One "Name=Source" input of an HLSL Custom node as pg_materials takes it."""
+    hlsl_name, _, source = entry.partition('=')
+    kind, _, arg = source.partition(':')
+    if kind == 'scalar':
+        return hlsl_name, ('scalar', hlsl_name, float(arg or 0.0))
+    if kind == 'color':
+        return hlsl_name, ('color', hlsl_name, tuple(float(x) for x in (arg or '1,1,1').split(',')))
+    if kind == 'texture':
+        return hlsl_name, ('texture', hlsl_name)
+    if kind == 'instance':
+        return hlsl_name, ('instance', int(arg or 0), 0.0)
+    if kind == 'instance3':
+        return hlsl_name, ('instance3', int(arg or 0), (1, 1, 1))
+    return hlsl_name, source
+
+
+def _material_settings(settings):
+    """A custom shader's settings as material properties. cast_shadow is the component's (set where parts are placed);
+    shading_model is given by name ("unlit", "default_lit", ...)."""
+    out = {}
+    for key, value in settings.items():
+        if key == 'cast_shadow':
+            continue
+        if key == 'shading_model' and isinstance(value, str):
+            value = getattr(unreal.MaterialShadingModel, 'MSM_' + value.upper())
+        out[key] = value
+    return out
+
+
+def _custom_material(folder, slot, m):
+    """A slot whose surface the agent wrote: `hlsl` is the pixel stage (one Custom node; its return and extra outputs
+    go to material properties by `wire`), `vertex_hlsl` the vertex stage (a second Custom node returning the offset
+    in centimetres). Its params are material parameters named in PascalCase and inputs of that name in both stages.
+    Raises pg_materials.CompileError; lines are counted in the given code."""
+    params = m.get('params') or {}
+    shared = []
+    for key, value in params.items():
+        name = pg_materials.pascal(key)
+        shared.append((name, ('color', name, tuple(value)) if isinstance(value, (list, tuple)) else ('scalar', name, float(value))))
+    inputs = [_input(e) for e in m.get('inputs') or []] + shared
+    vertex = None
+    if m.get('vertex_hlsl'):
+        vertex = ('#line 0\n' + str(m['vertex_hlsl']), [_input(e) for e in m.get('vertex_inputs') or []] + shared)
+    safe = ''.join(c if c.isalnum() else '_' for c in str(m.get('name') or slot))
+    master, _made = pg_materials.make_material(f'{ROOT}/Materials', f'M_PgCustom_{safe}', '#line 0\n' + str(m.get('hlsl', '')), inputs, str(m.get('returns', 'float3')),
+                                               [tuple(x) for x in m.get('extra_outputs') or []], dict(m.get('wire') or {}),
+                                               _material_settings(m.get('settings') or {}),
+                                               vertex=vertex)
+    EAL.save_asset(master.get_path_name().split('.')[0])
+    scalars = {pg_materials.pascal(k): v for k, v in params.items() if not isinstance(v, (list, tuple))}
+    colors = {pg_materials.pascal(k): v for k, v in params.items() if isinstance(v, (list, tuple))}
+    return pg_materials.instance(folder, 'MI_' + ''.join(c if c.isalnum() else '_' for c in slot), master, scalars, colors, {})
+
+
+def _slot_materials(scene_name, spec, base, notes=None, counts=None):
     folder = f'{ROOT}/Scenes/{scene_name}/Materials'
     out, textures = {}, 0
     for slot, m in spec.items():
+        if m.get('shader') == 'custom':
+            try:
+                out[slot] = _custom_material(folder, slot, m)
+                if counts is not None:
+                    counts['custom_shaders'] = counts.get('custom_shaders', 0) + 1
+            except pg_materials.CompileError as e:
+                line, message = pg_materials.read_error(e.errors)
+                if notes is not None:
+                    notes.append(f"Slot '{slot}': its custom shader does not compile (line {line}: {message}); the plain surface stands in.")
+                out[slot] = pg_materials.instance(folder, 'MI_' + ''.join(c if c.isalnum() else '_' for c in slot), base['surface'], {}, {}, {})
+            continue
         if m.get('shader') == 'sheet':
             picture = (m.get('maps') or {}).get('albedo')
             tex = {'SheetTex': _texture(picture, linear=False)} if picture and os.path.isfile(picture) else {}
@@ -257,7 +356,7 @@ def _slot_materials(scene_name, spec, base):
         window = m.get('shader') == 'window'
         scalars = {pg_materials.pascal(k): m[k] for k in SCALARS if k in m}
         scalars.update({pg_materials.pascal(k): 1.0 if m[k] else 0.0 for k in FLAGS if k in m})
-        colors = {pg_materials.pascal(k): m[k] for k in COLORS if k in m}
+        colors = {pg_materials.pascal(k): _light(m[k]) for k in COLORS if k in m}
         tex = {}
         maps = m.get('maps') or {}
         if not window and maps.get('albedo') and os.path.isfile(maps['albedo']):
@@ -281,7 +380,7 @@ def _light_rotation(d):
     return unreal.MathLibrary.find_look_at_rotation(unreal.Vector(), _vec(direction))
 
 
-def _lighting(rig, folder, base, scene_name, notes):
+def _lighting(rig, folder, base, scene_name, notes, passes=None, counts=None):
     count = 0
     sky = rig.get('sky') or {}
     amb = rig.get('ambient') or {}
@@ -291,8 +390,8 @@ def _lighting(rig, folder, base, scene_name, notes):
     comp.set_static_mesh(unreal.load_asset('/Engine/BasicShapes/Sphere'))
     dome.set_actor_scale3d(unreal.Vector(40000.0, 40000.0, 40000.0))
     comp.set_material(0, pg_materials.instance(f'{ROOT}/Scenes/{scene_name}/Materials', 'MI__sky', base['sky'], {'Energy': float(sky.get('energy', 1.0))},
-                                               {'Top': sky.get('top', [0.3, 0.5, 0.85]), 'Horizon': sky.get('horizon', [0.7, 0.8, 0.9]),
-                                                'Ground': sky.get('ground', [0.2, 0.2, 0.22])}, {}))
+                                               {'Top': _light(sky.get('top', [0.3, 0.5, 0.85])), 'Horizon': _light(sky.get('horizon', [0.7, 0.8, 0.9])),
+                                                'Ground': _light(sky.get('ground', [0.2, 0.2, 0.22]))}, {}))
     comp.set_cast_shadow(False)
     comp.set_collision_profile_name('NoCollision')
     sl = _spawn(unreal.SkyLight, 'SkyLight', folder)
@@ -303,6 +402,18 @@ def _lighting(rig, folder, base, scene_name, notes):
     slc.set_editor_property('real_time_capture', False)
     slc.set_editor_property('sky_distance_threshold', 1000000.0)
     slc.set_intensity(float(amb.get('energy', 0.5)) * float(rig.get('sky_light_per_ambient', 8.0)))
+    if rig.get('sky_light_matches_ambient') and amb.get('color'):
+        # Gathering the dome shades everything in the sky's deep blue, and by how much depends on what else stands in
+        # the scene. A rig that asks for it gets an even light of its ambient colour from all round instead (the
+        # engine's plain grey cube, tinted), as the Godot adapter's ambient is.
+        cube = unreal.load_asset('/Engine/EngineResources/GrayLightTextureCube') or unreal.load_asset('/Engine/EngineResources/GrayTextureCube')
+        if cube:
+            slc.set_editor_property('source_type', unreal.SkyLightSourceType.SLS_SPECIFIED_CUBEMAP)
+            slc.set_cubemap(cube)
+            slc.set_editor_property('lower_hemisphere_is_black', False)
+            slc.set_light_color(_color(amb['color']))
+        else:
+            notes.append("The sky light could not be given the rig's ambient colour (no plain cube texture in this engine); it gathers the sky.")
     for name, shadows in (('key', True), ('fill', False), ('rim', False)):
         d = rig.get(name)
         if not isinstance(d, dict):
@@ -310,7 +421,9 @@ def _lighting(rig, folder, base, scene_name, notes):
         a = _spawn(unreal.DirectionalLight, name.title(), folder, None, _light_rotation(d))
         lc = a.light_component
         lc.set_mobility(unreal.ComponentMobility.MOVABLE)
-        lc.set_intensity(float(d.get('energy', 1.0)) * math.pi)          # lux that give the same diffuse light as the rig's energy
+        # Lux that give the same diffuse light as the rig's energy; a rig may scale its suns for this engine (set by eye
+        # where its film curve and the Godot adapter's part ways).
+        lc.set_intensity(float(d.get('energy', 1.0)) * math.pi * float(rig.get('unreal_sun_scale', 1.0)))
         lc.set_light_color(_color(d.get('color', [1, 1, 1])))
         lc.set_cast_shadows(bool(shadows and d.get('shadows', True)))
         lc.set_editor_property('light_source_angle', float(d.get('softness_deg', 1.0)))
@@ -339,13 +452,34 @@ def _lighting(rig, folder, base, scene_name, notes):
     put('bloom_threshold', float(glow.get('threshold', 1.0)) if glow.get('intensity') else -1.0)
     put('ambient_occlusion_intensity', 0.6 if rig.get('ssao') else 0.0)
     put('vignette_intensity', 0.0)
+    blend = []
+    for i, d in enumerate(passes or []):
+        pass_name = ''.join(c if c.isalnum() else '_' for c in str(d.get('name', f'pass_{i}')))
+        try:
+            m, _made = pg_materials.make_screen_pass(f'{ROOT}/Materials', f'M_PgPass_{pass_name}', str(d.get('hlsl', '')), d.get('params'))
+        except pg_materials.CompileError as e:
+            line, message = pg_materials.read_error(e.errors)
+            notes.append(f"Screen pass '{pass_name}' left out: line {line}: {message}")
+            continue
+        EAL.save_asset(m.get_path_name().split('.')[0])
+        blend.append(unreal.WeightedBlendable(1.0, m))
+    if blend:
+        s.set_editor_property('weighted_blendables', unreal.WeightedBlendables(blend))
+    if counts is not None:
+        counts['screen_passes'] = len(blend)
     grade = rig.get('grade') or {}
     if grade:
         sat, con, gain = float(grade.get('saturation', 1.0)), float(grade.get('contrast', 1.0)), float(grade.get('brightness', 1.0))
         put('color_saturation', unreal.Vector4(sat, sat, sat, 1.0))
         put('color_contrast', unreal.Vector4(con, con, con, 1.0))
         put('color_gain', unreal.Vector4(gain, gain, gain, 1.0))
-    if str(rig.get('tonemap', 'aces')) != 'aces':
+    if rig.get('unreal_tone_curve') is not None:
+        # How much of Unreal's film curve is applied (1: all of it, which greys strong sky blues; 0: none, colours as
+        # the shaders gave them, clipped at white).
+        put('tone_curve_amount', float(rig['unreal_tone_curve']))
+        put('expand_gamut', 0.0)
+        put('blue_correction', 0.0)
+    elif str(rig.get('tonemap', 'aces')) != 'aces':
         notes.append(f"Tonemap '{rig.get('tonemap')}' is not set: Unreal's own filmic curve is used.")
     pp.set_editor_property('settings', s)
     return count
@@ -380,13 +514,13 @@ def build(spec):
     new = _open_level(level)
     cleared = 0 if new else _clear()
     folder = f'Clawku/{name}'
-    counts = {'assets': 0, 'parts': 0, 'instances': 0, 'triangles': 0, 'draw_calls': 0, 'solids': 0, 'lights': 0}
+    counts = {'assets': 0, 'parts': 0, 'instances': 0, 'triangles': 0, 'draw_calls': 0, 'solids': 0, 'lights': 0, 'screen_passes': 0, 'custom_shaders': 0}
     t = time.time()
     base = masters()
-    mats, textures = _slot_materials(name, spec.get('materials') or {}, base)
+    mats, textures = _slot_materials(name, spec.get('materials') or {}, base, notes, counts)
     timing = {'materials_s': round(time.time() - t, 2)}
     t = time.time()
-    counts['lights'] += _lighting(spec.get('lighting') or {}, folder, base, name, notes)
+    counts['lights'] += _lighting(spec.get('lighting') or {}, folder, base, name, notes, spec.get('screen_passes'), counts)
     ground = spec.get('ground')
     if isinstance(ground, dict):
         size = ground.get('size', [200, 200])
@@ -415,7 +549,11 @@ def build(spec):
             if not mine:
                 continue
             t = time.time()
-            mesh, tris = meshes.get(part)
+            try:
+                mesh, tris = meshes.get(part)
+            except pg_solids.SolidError as e:
+                notes.append(f'A solid part could not be made ({e}); it is left out.')
+                continue
             t_mesh += time.time() - t
             t = time.time()
             comp = _add_component(actor, unreal.InstancedStaticMeshComponent.static_class())
@@ -424,8 +562,11 @@ def build(spec):
             comp.set_num_custom_data_floats(7)
             comp.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
             comp.component_tags = ['slot:' + str(part.get('slot')), 'part:' + str(key), 'tier:' + str(part.get('tier', 1))]
-            if (spec.get('materials') or {}).get(part.get('slot'), {}).get('shader') == 'sheet':
+            slot_material = (spec.get('materials') or {}).get(part.get('slot'), {})
+            if slot_material.get('shader') == 'sheet':
                 comp.set_cast_shadow(False)                # a picture (a sign's face, a window's view) is not a wall: light passes
+            if (slot_material.get('settings') or {}).get('cast_shadow') is False:
+                comp.set_cast_shadow(False)                # a custom shader that asks for it (a cloud that moves in its vertex stage)
             tier = int(part.get('tier', 1))
             if tier == 1:
                 comp.set_cull_distances(0, int(float(lod.get('medium_end_m', 150.0)) * 100))
@@ -470,6 +611,10 @@ def build(spec):
                 counts['lights'] += 1
         counts['assets'] += 1
     counts['imports'] = _imports(spec.get('imports') or [], folder, notes, counts)
+    world = {}
+    if isinstance(spec.get('world'), dict) and spec['world']:
+        from clawku_graphics_toolset import pg_world
+        world = pg_world.build(spec['world'], name, folder, mats, notes)
     timing['meshes_s'], timing['instances_s'] = round(t_mesh, 2), round(t_inst, 2)
     unreal.SystemLibrary.execute_console_command(_world(), 'r.SkylightRecapture')
     t = time.time()
@@ -480,7 +625,8 @@ def build(spec):
         uv['scale_min'] = 0.0
     _cap['sky_for'] = None
     return {'scene': level, 'engine': unreal.SystemLibrary.get_engine_version(), 'counts': counts, 'uv': uv, 'notes': notes,
-            'meshes_made': meshes.made, 'meshes_reused': meshes.reused, 'meshes_with_stand_in': meshes.lods, 'textures': textures, 'cleared_actors': cleared,
+            'world': world,
+            'meshes_made': meshes.made, 'meshes_reused': meshes.reused, 'meshes_with_stand_in': meshes.lods, 'solid_parts': meshes.solids, 'solid_volume_m3': round(meshes.solid_volume, 4), 'textures': textures, 'cleared_actors': cleared,
             'materials': {k: v.get_path_name().split('.')[0] for k, v in mats.items()}, 'timing': timing,
             'seconds': round(time.time() - t0, 2)}
 
@@ -652,12 +798,16 @@ def capture(req):
     world = _world()
     # A render target belongs to the level it was made in and goes with it, so each picture makes its own.
     _cap['rt'] = unreal.RenderingLibrary.create_render_target2d(world, w, h, unreal.TextureRenderTargetFormat.RTF_RGBA8)
+    # The picture is written for a screen (gamma 2.2): without this the target holds the light's own numbers and
+    # every picture comes out dark and heavy.
+    _cap['rt'].set_editor_property('target_gamma', 2.2)
     loc, look = _vec(req['camera_position']), _vec(req['look_at'])
     rot = unreal.MathLibrary.find_look_at_rotation(loc, look)
     actor = _actors().spawn_actor_from_class(unreal.SceneCapture2D, loc, rot)
     actor.set_actor_label('ClawkuCapture')
     scene_name = (level or world.get_path_name().split('.')[0]).rsplit('/', 1)[1]
     changed = []
+    held = []
     try:
         comp = actor.capture_component2d
         comp.set_editor_property('texture_target', _cap['rt'])
@@ -669,6 +819,14 @@ def capture(req):
         comp.set_editor_property('fov_angle', math.degrees(2.0 * math.atan(math.tan(fov_v * 0.5) * w / h)))
         comp.set_editor_property('capture_source', unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
         flags = []
+        if view != 'final':
+            # A diagnostic view shows the scene itself, without the agent's screen passes; they come back afterwards.
+            for a in _actors().get_all_level_actors():
+                if isinstance(a, unreal.PostProcessVolume) and len(a.settings.weighted_blendables.array):
+                    held.append((a, a.settings.weighted_blendables))
+                    st = a.settings
+                    st.set_editor_property('weighted_blendables', unreal.WeightedBlendables([]))
+                    a.set_editor_property('settings', st)
         pps = comp.get_editor_property('post_process_settings')
         flat = view in ('uv', 'normals', 'depth', 'albedo', 'roughness')
         if view == 'clay':
@@ -742,6 +900,10 @@ def capture(req):
         for mi in changed:
             MEL.set_material_instance_scalar_parameter_value(mi, 'DebugView', 0.0)
             MEL.update_material_instance(mi)
+        for volume, blendables in held:
+            st = volume.settings
+            st.set_editor_property('weighted_blendables', blendables)
+            volume.set_editor_property('settings', st)
         _actors().destroy_actor(actor)
 
 
@@ -781,7 +943,8 @@ def walk(req):
 @unreal.uclass()
 class SceneBuildTools(unreal.ToolsetDefinition):
     """Whole procedural scenes from Clawku geometry plans and HLSL materials: build a level from a scene description,
-    write a material's surface as HLSL and get the compiler's errors back, take fixed-camera pictures in diagnostic
+    write a material's surface as HLSL and get the compiler's errors back, write full-screen passes, cut and join
+    solids with the engine's own geometry, take fixed-camera pictures in diagnostic
     views (final, untextured, wireframe, UV layout, normals, depth, base colour, roughness, lighting only, one
     material slot alone), and sweep a body through the level's collision."""
 
@@ -790,6 +953,12 @@ class SceneBuildTools(unreal.ToolsetDefinition):
     def build_scene(spec_path: str) -> str:
         """Builds the level described by a clawku-scene JSON file and returns what was made, as JSON: counts of parts,
         instances, triangles, collision boxes and lights, UV measurements, timings and anything that could not be done.
+
+        A material slot may carry its own shader: {"shader": "custom", "hlsl": pixel stage, "inputs": ["Name=Source"],
+        "returns", "extra_outputs", "wire": {output: material property}, "vertex_hlsl": vertex stage returning the
+        offset in centimetres, "vertex_inputs", "params": {name: number or [r, g, b]}}. "screen_passes" is a list of
+        full-screen passes ({"name", "hlsl", "params"}, see check_screen_pass). A plan part of shape "solid" carries a
+        tree for build_solid.
 
         Args:
             spec_path: Absolute path of the scene description (JSON) on this machine.
@@ -816,27 +985,62 @@ class SceneBuildTools(unreal.ToolsetDefinition):
         """
         if not asset_folder.startswith('/Game/'):
             raise ValueError('asset_folder must start with /Game/')
-        parsed = []
-        for entry in inputs:
-            hlsl_name, _, source = entry.partition('=')
-            kind, _, arg = source.partition(':')
-            if kind == 'scalar':
-                parsed.append((hlsl_name, ('scalar', hlsl_name, float(arg or 0.0))))
-            elif kind == 'color':
-                parsed.append((hlsl_name, ('color', hlsl_name, tuple(float(x) for x in (arg or '1,1,1').split(',')))))
-            elif kind == 'texture':
-                parsed.append((hlsl_name, ('texture', hlsl_name)))
-            elif kind == 'instance':
-                parsed.append((hlsl_name, ('instance', int(arg or 0), 0.0)))
-            elif kind == 'instance3':
-                parsed.append((hlsl_name, ('instance3', int(arg or 0), (1, 1, 1))))
-            else:
-                parsed.append((hlsl_name, source))
+        parsed = [_input(entry) for entry in inputs]
         try:
             material, _made = pg_materials.make_material(asset_folder, name, code, parsed, returns, [], {'': wire_to}, {})
         except pg_materials.CompileError as e:
             return json.dumps({'ok': False, 'errors': e.errors})
         EAL.save_asset(material.get_path_name().split('.')[0])
+        return json.dumps({'ok': True, 'material': material.get_path_name().split('.')[0]})
+
+    @toolset_registry.tool_call(mode=unreal.ToolAccessMode.WRITE)
+    @staticmethod
+    def build_solid(asset_path: str, tree_json: str) -> str:
+        """Cuts and joins simple solids into one StaticMesh with the engine's own geometry (boolean and extrude) and
+        returns JSON: {"ok": true, "mesh": path, "triangles", "volume_m3", "area_m2", "bounds_min", "bounds_max"} or
+        {"ok": false, "error": why}.
+
+        Args:
+            asset_path: Where to save the mesh, for example /Game/Clawku/Meshes/SM_Wall.
+            tree_json: A solid node as JSON, in metres with +Y up: {"box": [x,y,z], "at", "yaw"} | {"cyl": [diameter,
+                length], "sides", "axis": "x"|"y"|"z", "at"} | {"prism": [[x,y],...], "depth", "at", "yaw"} (an
+                outline in the XY plane pushed along Z) | {"op": "union"|"difference"|"intersection", "of": [nodes]}
+                (difference: the first minus the rest).
+        """
+        if not asset_path.startswith('/Game/'):
+            raise ValueError('asset_path must start with /Game/')
+        try:
+            mesh, measured = pg_solids.build(json.loads(tree_json))
+        except pg_solids.SolidError as e:
+            return json.dumps({'ok': False, 'error': str(e)})
+        if EAL.does_asset_exist(asset_path):
+            EAL.delete_asset(asset_path)
+        options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
+        options.enable_recompute_normals = False
+        options.enable_recompute_tangents = True
+        options.enable_nanite = False
+        asset, outcome = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(mesh, asset_path, options)
+        if outcome != unreal.GeometryScriptOutcomePins.SUCCESS or asset is None:
+            return json.dumps({'ok': False, 'error': f'could not create {asset_path}'})
+        EAL.save_asset(asset_path)
+        return json.dumps({'ok': True, 'mesh': asset_path, **measured})
+
+    @toolset_registry.tool_call(mode=unreal.ToolAccessMode.WRITE)
+    @staticmethod
+    def check_screen_pass(code: str) -> str:
+        """Compiles a full-screen pass and returns JSON: {"ok": true, "material": path} or {"ok": false, "errors":
+        [the compiler's messages; lines are counted in the given code]}. Put passes in a scene description's
+        screen_passes list (key "hlsl") for build_scene.
+
+        Args:
+            code: HLSL defining float4 screen_pass(float2 uv), with any helper functions. It may call scene_color(uv),
+                scene_depth_m(uv) and view_position(uv), and read pixel, time and p0..p3.
+        """
+        try:
+            material, _made = pg_materials.make_screen_pass(f'{ROOT}/Materials', 'M_PgPassCheck', code)
+        except pg_materials.CompileError as e:
+            line, message = pg_materials.read_error(e.errors)
+            return json.dumps({'ok': False, 'line': line, 'message': message, 'errors': e.errors})
         return json.dumps({'ok': True, 'material': material.get_path_name().split('.')[0]})
 
     @toolset_registry.tool_call(mode=unreal.ToolAccessMode.WRITE)

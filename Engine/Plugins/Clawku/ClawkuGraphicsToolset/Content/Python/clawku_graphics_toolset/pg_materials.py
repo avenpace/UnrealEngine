@@ -68,9 +68,20 @@ def _node(material, kind, x, y):
         n = MEL.create_material_expression(material, unreal.MaterialExpressionPerInstanceCustomData3Vector, x, y)
         n.set_editor_property('data_index', int(kind[1]))
         n.set_editor_property('const_default_value', unreal.LinearColor(float(kind[2][0]), float(kind[2][1]), float(kind[2][2]), 1.0))
+    elif what == 'vector4':
+        n = MEL.create_material_expression(material, unreal.MaterialExpressionVectorParameter, x, y)
+        n.set_editor_property('parameter_name', kind[1])
+        n.set_editor_property('default_value', unreal.LinearColor(*[float(v) for v in kind[2]]))
+    elif what == 'scene_texture':
+        n = MEL.create_material_expression(material, unreal.MaterialExpressionSceneTexture, x, y)
+        n.set_editor_property('scene_texture_id', kind[1])
     else:
         raise ValueError(f"unknown input kind '{what}'")
     return n
+
+
+# Which output pin of an input node feeds the Custom node (default: the first).
+OUT_PIN = {'vector4': 'RGBA'}
 
 
 def digest(*parts):
@@ -83,14 +94,16 @@ def compile_errors(material):
     return [str(x) for x in got] if got else []
 
 
-def make_material(folder, name, code, inputs, returns, extra_outputs, wiring, settings=None, reuse=True):
+def make_material(folder, name, code, inputs, returns, extra_outputs, wiring, settings=None, reuse=True, vertex=None):
     """Build `folder/name_<digest>`: every input feeds one Custom node holding `code`; `wiring` maps the node's
     outputs ('' is its return value) to material properties. Returns (material, created). Raises CompileError.
 
     inputs: [(hlsl name, node description)]; returns: 'float1'..'float4'; extra_outputs: [(name, type)];
-    settings: material properties to set (for example {'tangent_space_normal': False})."""
+    settings: material properties to set (for example {'tangent_space_normal': False}).
+    vertex: (code, inputs) of a second Custom node that returns the vertex offset (float3, centimetres, world
+    space) and drives WorldPositionOffset: the vertex stage, kept apart from the pixel stage's node."""
     settings = settings or {}
-    path = f"{folder}/{name}_{digest(code, inputs, returns, extra_outputs, wiring, settings)}"
+    path = f"{folder}/{name}_{digest(code, inputs, returns, extra_outputs, wiring, settings, vertex)}"
     if reuse and unreal.EditorAssetLibrary.does_asset_exist(path):
         return unreal.load_asset(path), False
     if unreal.EditorAssetLibrary.does_asset_exist(path):
@@ -118,12 +131,29 @@ def make_material(folder, name, code, inputs, returns, extra_outputs, wiring, se
     problems = []
     for i, (hlsl_name, kind) in enumerate(inputs):
         node = _node(material, kind, -800, i * 90 - 600)
-        if not MEL.connect_material_expressions(node, '', custom, hlsl_name):
+        if not MEL.connect_material_expressions(node, '' if isinstance(kind, str) else OUT_PIN.get(kind[0], ''), custom, hlsl_name):
             problems.append(f"could not connect input '{hlsl_name}'")
     for out_name, prop in wiring.items():
         if not MEL.connect_material_property(custom, 'return' if out_name == '' and outs else out_name, PROPERTIES[prop]):
             if not MEL.connect_material_property(custom, out_name, PROPERTIES[prop]):
                 problems.append(f"could not connect output '{out_name or 'return'}' to {prop}")
+    if vertex:
+        v_code, v_inputs = vertex
+        vnode = MEL.create_material_expression(material, unreal.MaterialExpressionCustom, -400, 700)
+        vnode.set_editor_property('code', v_code)
+        vnode.set_editor_property('output_type', OUT_TYPES['float3'])
+        v_pins = []
+        for hlsl_name, _kind in v_inputs:
+            pin = unreal.CustomInput()
+            pin.set_editor_property('input_name', hlsl_name)
+            v_pins.append(pin)
+        vnode.set_editor_property('inputs', v_pins)
+        for i, (hlsl_name, kind) in enumerate(v_inputs):
+            node = _node(material, kind, -800, 700 + i * 90)
+            if not MEL.connect_material_expressions(node, '' if isinstance(kind, str) else OUT_PIN.get(kind[0], ''), vnode, hlsl_name):
+                problems.append(f"could not connect vertex input '{hlsl_name}'")
+        if not MEL.connect_material_property(vnode, '', PROPERTIES['WorldPositionOffset']):
+            problems.append('could not connect the vertex stage to WorldPositionOffset')
     problems += compile_errors(material)
     if problems:
         unreal.EditorAssetLibrary.delete_asset(path)
@@ -152,3 +182,72 @@ def instance(folder, name, parent, scalars, colors, textures):
         MEL.set_material_instance_texture_parameter_value(mi, key, value)
     MEL.update_material_instance(mi)
     return mi
+
+
+# ------------------------------------------------------------------ full-screen passes
+# The agent writes `float4 screen_pass(float2 uv)` (and any helper functions) in HLSL. It may call scene_color(uv)
+# (the picture so far, linear, any place on screen), scene_depth_m(uv) (metres from the camera), view_position(uv)
+# (metres, camera space) and read pixel (one pixel in UV), time (seconds) and p0..p3 (four free float4 numbers): the
+# same contract as ClawkuScreenPass in the Godot fork, in this engine's language. The code lives in a local struct
+# inside one Custom node of a post-process material that runs before tone mapping; `#line 1` makes the compiler
+# count lines in the agent's code (this engine numbers the line after `#line n` as n + 1).
+PASS_HEAD = """struct ClawkuPass {
+FMaterialPixelParameters Parameters;
+float time; float2 pixel; float4 p0; float4 p1; float4 p2; float4 p3;
+float4 scene_color(float2 u) { return SceneTextureLookup(ViewportUVToSceneTextureUV(saturate(u), 14), 14, false) * View.OneOverPreExposure; }
+float scene_depth_m(float2 u) { return SceneTextureLookup(ViewportUVToSceneTextureUV(saturate(u), 1), 1, false).r * 0.01; }
+float3 view_position(float2 u) { float m = scene_depth_m(u); return float3((u.x * 2.0 - 1.0) * m / View.ViewToClip[0][0], (1.0 - u.y * 2.0) * m / View.ViewToClip[1][1], -m); }
+// The world as the scene's plans have it: metres, +Y up (Unreal's X, Z, Y in centimetres).
+float3 clawku_world(float3 v) { return float3(v.x, v.z, v.y); }
+float3 camera_position() { return clawku_world(LWCHackToFloat(ResolvedView.WorldCameraOrigin)) * 0.01; }
+float3 world_direction(float3 v) { return clawku_world(mul(float3(v.x, v.y, -v.z), (float3x3)ResolvedView.ViewToTranslatedWorld)); }
+float3 world_ray(float2 u) { return normalize(world_direction(float3((u.x * 2.0 - 1.0) / View.ViewToClip[0][0], (1.0 - u.y * 2.0) / View.ViewToClip[1][1], -1.0))); }
+float3 world_position(float2 u) { return camera_position() + world_direction(view_position(u)); }
+#line 0
+"""
+PASS_TAIL = """
+};
+ClawkuPass clawku_pass;
+clawku_pass.Parameters = Parameters;
+clawku_pass.time = ClawkuTime; clawku_pass.pixel = View.ViewSizeAndInvSize.zw;
+clawku_pass.p0 = P0; clawku_pass.p1 = P1; clawku_pass.p2 = P2; clawku_pass.p3 = P3;
+float4 clawku_result = clawku_pass.screen_pass(GetViewportUV(Parameters));
+return float3(clawku_result.rgb * View.PreExposure) + 0.0 * (ClawkuColor.rgb + ClawkuDepth.rgb);"""
+
+
+def make_screen_pass(folder, name, code, params=None, reuse=True):
+    """A post-process material from the agent's `float4 screen_pass(float2 uv)`. Returns (material, created); raises
+    CompileError with the compiler's messages (lines counted in the agent's code)."""
+    values = [list(v) for v in (params or [])][:4]
+    values += [[0.0, 0.0, 0.0, 0.0]] * (4 - len(values))
+    inputs = [('ClawkuColor', ('scene_texture', unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0)),
+              ('ClawkuDepth', ('scene_texture', unreal.SceneTextureId.PPI_SCENE_DEPTH)),
+              ('ClawkuTime', 'Time')]
+    inputs += [(f'P{i}', ('vector4', f'P{i}', values[i])) for i in range(4)]
+    settings = {'material_domain': unreal.MaterialDomain.MD_POST_PROCESS, 'blendable_location': PASS_LOCATION}
+    return make_material(folder, name, PASS_HEAD + code + PASS_TAIL, inputs, 'float3', [], {'': 'EmissiveColor'}, settings, reuse)
+
+
+def _pass_location():
+    for key in ('BL_SCENE_COLOR_BEFORE_BLOOM', 'BL_SCENE_COLOR_AFTER_DOF', 'BL_BEFORE_TONEMAPPING'):
+        if hasattr(unreal.BlendableLocation, key):
+            return getattr(unreal.BlendableLocation, key)
+    raise RuntimeError('this engine has no blendable location before tone mapping')
+
+
+PASS_LOCATION = _pass_location()
+
+
+_AT = None
+
+
+def read_error(errors):
+    """(line, message) of the first compiler error among the engine's messages; the line is in the agent's code."""
+    global _AT
+    import re
+    _AT = _AT or re.compile(r'Material\.ush:(\d+):\d+: error: ([^\n]*)')
+    for text in errors:
+        m = _AT.search(str(text))
+        if m:
+            return int(m.group(1)), m.group(2).strip()
+    return None, (str(errors[0]).strip().split('\n')[0] if errors else '')
