@@ -331,6 +331,10 @@ def _custom_material(folder, slot, m):
     for key, value in params.items():
         name = pg_materials.pascal(key)
         shared.append((name, ('color', name, tuple(value)) if isinstance(value, (list, tuple)) else ('scalar', name, float(value))))
+    # Pictures the shader reads: `textures` is {name: file}; each is a texture input named in PascalCase (in the code
+    # Texture2DSample(Name, NameSampler, uv)), set on the slot's instance.
+    pictures = {pg_materials.pascal(k): str(v) for k, v in (m.get('textures') or {}).items()}
+    shared = shared + [(name, ('texture', name)) for name in pictures]
     inputs = [_input(e) for e in m.get('inputs') or []] + shared
     vertex = None
     if m.get('vertex_hlsl'):
@@ -343,7 +347,8 @@ def _custom_material(folder, slot, m):
     EAL.save_asset(master.get_path_name().split('.')[0])
     scalars = {pg_materials.pascal(k): v for k, v in params.items() if not isinstance(v, (list, tuple))}
     colors = {pg_materials.pascal(k): v for k, v in params.items() if isinstance(v, (list, tuple))}
-    return pg_materials.instance(folder, 'MI_' + ''.join(c if c.isalnum() else '_' for c in slot), master, scalars, colors, {})
+    return pg_materials.instance(folder, 'MI_' + ''.join(c if c.isalnum() else '_' for c in slot), master, scalars, colors,
+                                 {name: _texture(path, False) for name, path in pictures.items()})
 
 
 def _slot_materials(scene_name, spec, base, notes=None, counts=None):
