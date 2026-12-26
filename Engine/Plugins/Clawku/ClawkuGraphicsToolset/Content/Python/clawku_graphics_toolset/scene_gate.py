@@ -1,0 +1,204 @@
+"""The scene gate's inspection, run inside the editor on the level as built (never on what was asked for): what
+stands in it, with which materials and collision; which solids overlap; what floats; where a walking body can pass
+through something it can see; where the floor is missing. It measures and reports numbers in the plan's own space
+(metres, +Y up); Studio's studio/procgen/gate.py judges them against the plan. Its twin for our Godot fork is
+procgen/pg_gate.gd, and the two report the same fields.
+
+request: scene (level path), walker {radius, height}, shrink_m, band [low, high], surface_probes, min_size_m,
+floor_points [[x, z], ...].
+"""
+import math
+
+import unreal
+
+TAG = 'clawku_procgen'
+KNOWN = ('Ground', 'Sky')                                       # the build's own ground sheet and sky dome
+STATIC = unreal.TraceTypeQuery.TRACE_TYPE_QUERY1
+
+
+def _vec(p):
+    return unreal.Vector(float(p[0]) * 100.0, float(p[2]) * 100.0, float(p[1]) * 100.0)
+
+
+def _plan(v):
+    return (v.x / 100.0, v.z / 100.0, v.y / 100.0)
+
+
+def _r(box, n=3):
+    return [round(float(x), n) for x in box]
+
+
+def _hit(h):
+    """A trace's result as plain values: (blocking, started inside, distance m, point in plan space, actor label)."""
+    if h is None:
+        return None
+    t = h.to_tuple()
+    comp = next((x for x in t if isinstance(x, unreal.PrimitiveComponent)), None)
+    owner = comp.get_owner() if comp else next((x for x in t if isinstance(x, unreal.Actor)), None)
+    return {'blocking': bool(t[0]), 'inside': bool(t[1]), 'distance_m': float(t[3]) / 100.0, 'point': _plan(t[5]),
+            'actor': owner.get_actor_label() if owner else '?'}
+
+
+def _tags(thing, attr):
+    return {str(t).split(':', 1)[0]: str(t).split(':', 1)[1] for t in getattr(thing, attr) if ':' in str(t)}
+
+
+def _instance_box(comp, i, lo, hi):
+    """One instance's box in plan space: its mesh's box carried through the instance's own place and turn."""
+    xf = comp.get_instance_transform(i, True)
+    if isinstance(xf, tuple):
+        xf = next(x for x in xf if isinstance(x, unreal.Transform))
+    pts = [_plan(unreal.MathLibrary.transform_location(xf, unreal.Vector(x, y, z))) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
+    return [min(p[k] for p in pts) for k in range(3)] + [max(p[k] for p in pts) for k in range(3)], _plan(xf.translation)
+
+
+def census(actors, band, min_size):
+    assets, extra, meet, bodies = [], [], [], {}
+    placed = counted = 0
+    for a in actors:
+        if TAG not in [str(t) for t in a.tags]:
+            continue
+        label = a.get_actor_label()
+        if label.endswith('_Collision'):
+            bodies[label[:-len('_Collision')]] = a
+    for a in actors:
+        if TAG not in [str(t) for t in a.tags]:
+            continue
+        label, tags = a.get_actor_label(), _tags(a, 'tags')
+        if 'plan' not in tags:
+            if label.endswith('_Collision') or label in KNOWN or isinstance(a, (unreal.Light, unreal.SkyLight, unreal.SkyAtmosphere, unreal.ExponentialHeightFog,
+                                                                                   unreal.PostProcessVolume, unreal.VolumetricCloud)) or label.startswith('Import_'):
+                continue
+            extra.append({'name': label, 'class': a.get_class().get_name()})
+            continue
+        total, parts, bounds, slots = 0, 0, None, {}
+        for comp in a.get_components_by_class(unreal.InstancedStaticMeshComponent):
+            mesh = comp.static_mesh
+            n = comp.get_instance_count()
+            if mesh is None or n == 0:
+                continue
+            ct = _tags(comp, 'component_tags')
+            slot = ct.get('slot', '?')
+            parts += 1
+            total += n
+            if slot not in slots:
+                slots[slot] = {'material': comp.get_material(0) is not None, 'textured': None, 'shader': None}
+            mb = mesh.get_bounding_box()
+            for i in range(n):
+                b, origin = _instance_box(comp, i, mb.min, mb.max)
+                if abs(origin[0]) + abs(origin[1]) + abs(origin[2]) > 1e-6:
+                    placed += 1
+                bounds = b if bounds is None else [min(bounds[k], b[k]) for k in range(3)] + [max(bounds[k + 3], b[k + 3]) for k in range(3)]
+                reach = min(b[4], band[1]) - max(b[1], band[0])
+                if reach >= 0.5 and max(b[3] - b[0], b[5] - b[2]) >= min_size:
+                    meet.append(((b[3] - b[0]) * (b[5] - b[2]) * reach, label, ct.get('part', ''), slot, b))
+        body = bodies.get(label)
+        solids = len(body.get_components_by_class(unreal.BoxComponent)) if body else 0
+        at = None
+        assets.append({'id': label, 'plan': tags['plan'], 'at': at, 'yaw': None, 'instances': total, 'parts': parts, 'bounds': _r(bounds) if bounds else [],
+                       'slots': slots, 'solids': solids})
+        counted += total
+    return {'assets': assets, 'extra': extra, 'meet': meet, 'bodies': bodies, 'readable': counted < 8 or placed * 4 > counted}
+
+
+def _solid_box(box):
+    """A collision box as (centre, half sizes) in plan space; the builder turns assets by quarter turns or leaves the
+    box's own turn to the engine, so the half sizes are taken through its rotation."""
+    c = _plan(box.get_world_location())
+    e = box.get_scaled_box_extent()
+    yaw = math.radians(box.get_world_rotation().yaw)
+    hx = abs(math.cos(yaw)) * e.x + abs(math.sin(yaw)) * e.y
+    hy = abs(math.sin(yaw)) * e.x + abs(math.cos(yaw)) * e.y
+    return c, (hx / 100.0, e.z / 100.0, hy / 100.0)
+
+
+def overlaps(world, bodies, shrink, limit=200):
+    out, seen = [], set()
+    kinds = [unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY1, unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY2]
+    for aid, body in bodies.items():
+        for box in body.get_components_by_class(unreal.BoxComponent):
+            c, h = _solid_box(box)
+            if min(h) * 2.0 <= shrink * 2.0 + 0.01:
+                continue
+            half = unreal.Vector((h[0] - shrink) * 100.0, (h[2] - shrink) * 100.0, (h[1] - shrink) * 100.0)
+            hit = unreal.SystemLibrary.box_overlap_actors(world, _vec(c), half, kinds, None, [body]) or []
+            for other in hit:
+                who = other.get_actor_label()
+                who = who[:-len('_Collision')] if who.endswith('_Collision') else who
+                pair = tuple(sorted((aid, who)))
+                if pair in seen or who == aid:
+                    continue
+                seen.add(pair)
+                out.append({'a': pair[0], 'b': pair[1], 'at': _r(c, 2), 'solid': _r((h[0] * 2, h[1] * 2, h[2] * 2), 2)})
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def resting(world, assets, bodies):
+    out = []
+    for a in assets:
+        b = a['bounds']
+        if not b:
+            continue
+        own = [bodies[a['id']]] if a['id'] in bodies else []
+        gaps = []
+        for fx, fz in ((0.5, 0.5), (0.15, 0.15), (0.85, 0.15), (0.15, 0.85), (0.85, 0.85)):
+            x, z = b[0] + (b[3] - b[0]) * fx, b[2] + (b[5] - b[2]) * fz
+            h = _hit(unreal.SystemLibrary.line_trace_single(world, _vec((x, b[1] + 2.0, z)), _vec((x, b[1] - 200.0, z)), STATIC, False, own,
+                                                             unreal.DrawDebugTrace.NONE, True))
+            gaps.append(round(b[1] - h['point'][1], 3) if h and h['blocking'] else None)
+        out.append({'id': a['id'], 'lowest_y': b[1], 'gaps_m': gaps})
+    return out
+
+
+def surface(world, meet, walker, band, most):
+    meet.sort(key=lambda m: -m[0])
+    step = max(1.0, len(meet) / max(1.0, float(most)))
+    radius = float(walker.get('radius', 0.3))
+    height = min(float(walker.get('height', 1.75)), band[1] - band[0])
+    run, rows, tried, k = 1.0, [], 0, 0.0
+    while int(k) < len(meet) and len(rows) < most:
+        _, asset, part, slot, b = meet[int(k)]
+        k += step
+        mid = ((b[0] + b[3]) / 2.0, band[0] + height / 2.0 + 0.02, (b[2] + b[5]) / 2.0)
+        worst, sides = -1.0, 0
+        for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            half = abs(dx) * (b[3] - b[0]) / 2.0 + abs(dz) * (b[5] - b[2]) / 2.0
+            reach = run + radius + half
+            start = (mid[0] + dx * (half + radius + run), mid[1], mid[2] + dz * (half + radius + run))
+            end = (start[0] - dx * reach, mid[1], start[2] - dz * reach)
+            h = _hit(unreal.SystemLibrary.capsule_trace_single(world, _vec(start), _vec(end), radius * 100.0, height * 50.0, STATIC, False, [],
+                                                                unreal.DrawDebugTrace.NONE, True))
+            if h and h['inside']:
+                continue                                            # no room to stand on this side
+            sides += 1
+            worst = max(worst, (h['distance_m'] if h and h['blocking'] else reach) - run)
+        if not sides:
+            continue
+        tried += 1
+        rows.append({'asset': asset, 'part': part, 'slot': slot, 'box': _r(b), 'sides': sides, 'went_in_m': round(worst, 3),
+                     'depth_m': round(min(b[3] - b[0], b[5] - b[2]), 3)})
+    return {'candidates': len(meet), 'pushed': tried, 'rows': rows}
+
+
+def floor_at(world, points):
+    out = []
+    for p in points:
+        h = _hit(unreal.SystemLibrary.line_trace_single(world, _vec((p[0], 60.0, p[1])), _vec((p[0], -60.0, p[1])), STATIC, False, [],
+                                                         unreal.DrawDebugTrace.NONE, True))
+        found = bool(h and h['blocking'])
+        out.append({'at': [p[0], p[1]], 'found': found, 'y': round(h['point'][1], 3) if found else None})
+    return out
+
+
+def run(req, world, actors):
+    band = [float(x) for x in req.get('band', [0.2, 1.7])]
+    walker = req.get('walker') or {}
+    c = census(actors, band, float(req.get('min_size_m', 0.4)))
+    return {'schema': 'clawku-gate-report/1', 'engine': 'unreal', 'readable': c['readable'], 'assets': c['assets'], 'extra': c['extra'],
+            'overlaps': overlaps(world, c['bodies'], float(req.get('shrink_m', 0.05))),
+            'resting': resting(world, c['assets'], c['bodies']),
+            'surface': surface(world, c['meet'], walker, band, int(req.get('surface_probes', 400))),
+            'floor': floor_at(world, req.get('floor_points') or []),
+            'physics': {'walker': {'radius': float(walker.get('radius', 0.3)), 'height': float(walker.get('height', 1.75))}, 'band': band}}

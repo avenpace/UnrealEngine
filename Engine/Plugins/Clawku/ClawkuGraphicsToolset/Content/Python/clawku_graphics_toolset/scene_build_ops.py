@@ -963,6 +963,22 @@ def walk(req):
             'floor_checks': steps + 1, 'floor_found': floor, 'fell': floor < steps + 1, 'method': 'capsule sweep on the level collision'}
 
 
+def gate(req):
+    """The scene gate's inspection of a built level (scene_gate.py): what stands in it, overlapping solids, floating
+    assets, places a walking body passes through what it sees, missing floor. Physics queries and the level's own
+    actors only; nothing is drawn."""
+    import importlib
+
+    from clawku_graphics_toolset import scene_gate
+    importlib.reload(scene_gate)
+    level = req.get('scene')
+    if level and _world().get_path_name().split('.')[0] != level:
+        unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(level)
+    out = scene_gate.run(req, _world(), _actors().get_all_level_actors())
+    out['scene'] = level
+    return out
+
+
 # ------------------------------------------------------------------ the tools
 @unreal.uclass()
 class SceneBuildTools(unreal.ToolsetDefinition):
@@ -1080,6 +1096,20 @@ class SceneBuildTools(unreal.ToolsetDefinition):
                 alone), passes, perf_frames.
         """
         return json.dumps(capture(json.loads(request_json)))
+
+    @toolset_registry.tool_call(mode=unreal.ToolAccessMode.READ)
+    @staticmethod
+    def inspect_scene(request_json: str) -> str:
+        """Inspects a built level for the scene gate and returns JSON: every asset with its instance count, bounds,
+        materials and collision boxes; solids of different assets that share space; how far each asset's lowest point
+        is from what is below it; how far a walking body gets into each thing it is pushed at; whether there is floor
+        at the given points. All in metres, +Y up.
+
+        Args:
+            request_json: JSON object: scene (level path, optional), walker {radius, height}, shrink_m, band [low, high],
+                surface_probes, min_size_m, floor_points [[x, z], ...].
+        """
+        return json.dumps(gate(json.loads(request_json)))
 
     @toolset_registry.tool_call(mode=unreal.ToolAccessMode.READ)
     @staticmethod
