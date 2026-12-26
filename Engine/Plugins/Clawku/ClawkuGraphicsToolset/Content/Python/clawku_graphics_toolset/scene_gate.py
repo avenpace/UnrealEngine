@@ -14,6 +14,9 @@ import unreal
 TAG = 'clawku_procgen'
 KNOWN = ('Ground', 'Sky')                                       # the build's own ground sheet and sky dome
 STATIC = unreal.TraceTypeQuery.TRACE_TYPE_QUERY1
+# A free shape (a folded sheet, a carved solid, a mesh) wider than this is ground or backdrop: its box is not where
+# its surface is, so it is not pushed at. Boxes and cylinders are pushed at whatever their size.
+BIG_SHAPE_M = 6.0
 
 
 def _vec(p):
@@ -90,7 +93,9 @@ def census(actors, band, min_size):
                     placed += 1
                 bounds = b if bounds is None else [min(bounds[k], b[k]) for k in range(3)] + [max(bounds[k + 3], b[k + 3]) for k in range(3)]
                 reach = min(b[4], band[1]) - max(b[1], band[0])
-                if reach >= 0.5 and max(b[3] - b[0], b[5] - b[2]) >= min_size:
+                key = ct.get('part', '')
+                exact = key.startswith('box:') or key.startswith('cyl:')
+                if reach >= 0.5 and max(b[3] - b[0], b[5] - b[2]) >= min_size and (exact or max(b[3] - b[0], b[5] - b[2]) <= BIG_SHAPE_M):
                     meet.append(((b[3] - b[0]) * (b[5] - b[2]) * reach, label, ct.get('part', ''), slot, b))
         body = bodies.get(label)
         solids = len(body.get_components_by_class(unreal.BoxComponent)) if body else 0
@@ -123,13 +128,21 @@ def overlaps(world, bodies, shrink, limit=200):
             half = unreal.Vector((h[0] - shrink) * 100.0, (h[2] - shrink) * 100.0, (h[1] - shrink) * 100.0)
             hit = unreal.SystemLibrary.box_overlap_actors(world, _vec(c), half, kinds, None, [body]) or []
             for other in hit:
+                deep = 0.0
+                for theirs in other.get_components_by_class(unreal.BoxComponent):
+                    oc, oh = _solid_box(theirs)
+                    share = [min(c[k] + h[k], oc[k] + oh[k]) - max(c[k] - h[k], oc[k] - oh[k]) for k in range(3)]
+                    if min(share) > 0.0:
+                        deep = max(deep, min(share))
                 who = other.get_actor_label()
-                who = who[:-len('_Collision')] if who.endswith('_Collision') else who
+                if not who.endswith('_Collision'):
+                    continue                                        # the ground and the terrain: a post may stand in them
+                who = who[:-len('_Collision')]
                 pair = tuple(sorted((aid, who)))
                 if pair in seen or who == aid:
                     continue
                 seen.add(pair)
-                out.append({'a': pair[0], 'b': pair[1], 'at': _r(c, 2), 'solid': _r((h[0] * 2, h[1] * 2, h[2] * 2), 2)})
+                out.append({'a': pair[0], 'b': pair[1], 'depth_m': round(deep, 3), 'at': _r(c, 2), 'solid': _r((h[0] * 2, h[1] * 2, h[2] * 2), 2)})
                 if len(out) >= limit:
                     return out
     return out
@@ -172,12 +185,17 @@ def surface(world, meet, walker, band, most):
                                                                 unreal.DrawDebugTrace.NONE, True))
             if h and h['inside']:
                 continue                                            # no room to stand on this side
+            under = _hit(unreal.SystemLibrary.line_trace_single(world, _vec(start), _vec((start[0], start[1] - height / 2.0 - 3.0, start[2])), STATIC, False, [],
+                                                                 unreal.DrawDebugTrace.NONE, True))
+            if not (under and under['blocking']):
+                continue                                            # nothing to stand on there: nobody comes from this side
             sides += 1
             worst = max(worst, (h['distance_m'] if h and h['blocking'] else reach) - run)
         if not sides:
             continue
         tried += 1
-        rows.append({'asset': asset, 'part': part, 'slot': slot, 'box': _r(b), 'sides': sides, 'went_in_m': round(worst, 3),
+        rows.append({'asset': asset, 'part': part, 'slot': slot, 'box': _r(b), 'sides': sides, 'exact': part.startswith('box:') or part.startswith('cyl:'),
+                     'went_in_m': round(worst, 3),
                      'depth_m': round(min(b[3] - b[0], b[5] - b[2]), 3)})
     return {'candidates': len(meet), 'pushed': tried, 'rows': rows}
 
