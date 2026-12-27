@@ -75,6 +75,7 @@ def census(actors, band, min_size):
             extra.append({'name': label, 'class': a.get_class().get_name()})
             continue
         total, parts, bounds, slots = 0, 0, None, {}
+        feet = []                                                   # its five lowest pieces: [x, bottom, z], lowest first
         for comp in a.get_components_by_class(unreal.InstancedStaticMeshComponent):
             mesh = comp.static_mesh
             n = comp.get_instance_count()
@@ -92,6 +93,10 @@ def census(actors, band, min_size):
                 if abs(origin[0]) + abs(origin[1]) + abs(origin[2]) > 1e-6:
                     placed += 1
                 bounds = b if bounds is None else [min(bounds[k], b[k]) for k in range(3)] + [max(bounds[k + 3], b[k + 3]) for k in range(3)]
+                if len(feet) < 5 or b[1] < feet[-1][1]:
+                    feet.append([(b[0] + b[3]) / 2.0, b[1], (b[2] + b[5]) / 2.0])
+                    feet.sort(key=lambda f: f[1])
+                    del feet[5:]
                 reach = min(b[4], band[1]) - max(b[1], band[0])
                 key = ct.get('part', '')
                 exact = key.startswith('box:') or key.startswith('cyl:')
@@ -101,7 +106,7 @@ def census(actors, band, min_size):
         solids = len(body.get_components_by_class(unreal.BoxComponent)) if body else 0
         at = None
         assets.append({'id': label, 'plan': tags['plan'], 'at': at, 'yaw': None, 'instances': total, 'parts': parts, 'bounds': _r(bounds) if bounds else [],
-                       'slots': slots, 'solids': solids})
+                       'slots': slots, 'solids': solids, 'feet': [_r(f) for f in feet]})
         counted += total
     return {'assets': assets, 'extra': extra, 'meet': meet, 'bodies': bodies, 'readable': counted < 8 or placed * 4 > counted}
 
@@ -161,7 +166,16 @@ def resting(world, assets, bodies):
             h = _hit(unreal.SystemLibrary.line_trace_single(world, _vec((x, b[1] + 2.0, z)), _vec((x, b[1] - 200.0, z)), STATIC, False, own,
                                                              unreal.DrawDebugTrace.NONE, True))
             gaps.append(round(b[1] - h['point'][1], 3) if h and h['blocking'] else None)
-        out.append({'id': a['id'], 'lowest_y': b[1], 'gaps_m': gaps})
+        by = 'box'
+        if all(g is None for g in gaps) and a.get('feet'):
+            # Spread over ground that rises (trees up a valley side), the box's lowest corner is under the ground almost
+            # everywhere. Its own lowest pieces are measured instead, each over what is under it.
+            gaps, by = [], 'pieces'
+            for fx, fy, fz in a['feet']:
+                h = _hit(unreal.SystemLibrary.line_trace_single(world, _vec((fx, fy + 2.0, fz)), _vec((fx, fy - 200.0, fz)), STATIC, False, own,
+                                                                 unreal.DrawDebugTrace.NONE, True))
+                gaps.append(round(fy - h['point'][1], 3) if h and h['blocking'] else None)
+        out.append({'id': a['id'], 'lowest_y': b[1], 'gaps_m': gaps, 'by': by})
     return out
 
 
