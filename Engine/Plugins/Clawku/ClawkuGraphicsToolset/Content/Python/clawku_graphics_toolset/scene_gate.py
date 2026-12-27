@@ -46,11 +46,16 @@ def _tags(thing, attr):
     return {str(t).split(':', 1)[0]: str(t).split(':', 1)[1] for t in getattr(thing, attr) if ':' in str(t)}
 
 
-def _instance_box(comp, i, lo, hi):
-    """One instance's box in plan space: its mesh's box carried through the instance's own place and turn."""
+def _instance_transform(comp, i):
     xf = comp.get_instance_transform(i, True)
     if isinstance(xf, tuple):
         xf = next(x for x in xf if isinstance(x, unreal.Transform))
+    return xf
+
+
+def _instance_box(comp, i, lo, hi):
+    """One instance's box in plan space: its mesh's box carried through the instance's own place and turn."""
+    xf = _instance_transform(comp, i)
     pts = [_plan(unreal.MathLibrary.transform_location(xf, unreal.Vector(x, y, z))) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
     return [min(p[k] for p in pts) for k in range(3)] + [max(p[k] for p in pts) for k in range(3)], _plan(xf.translation)
 
@@ -103,7 +108,10 @@ def census(actors, band, min_size):
                 if reach >= 0.5 and max(b[3] - b[0], b[5] - b[2]) >= min_size and (exact or max(b[3] - b[0], b[5] - b[2]) <= BIG_SHAPE_M):
                     meet.append(((b[3] - b[0]) * (b[5] - b[2]) * reach, label, ct.get('part', ''), slot, b))
         body = bodies.get(label)
-        solids = len(body.get_components_by_class(unreal.BoxComponent)) if body else 0
+        solids = 0
+        if body:
+            solids = len(body.get_components_by_class(unreal.BoxComponent))
+            solids += sum(comp.get_instance_count() for comp in body.get_components_by_tag(unreal.InstancedStaticMeshComponent, 'clawku_solids'))
         at = None
         assets.append({'id': label, 'plan': tags['plan'], 'at': at, 'yaw': None, 'instances': total, 'parts': parts, 'bounds': _r(bounds) if bounds else [],
                        'slots': slots, 'solids': solids, 'feet': [_r(f) for f in feet]})
@@ -111,34 +119,37 @@ def census(actors, band, min_size):
     return {'assets': assets, 'extra': extra, 'meet': meet, 'bodies': bodies, 'readable': counted < 8 or placed * 4 > counted}
 
 
+def _half_sizes(x, y, z, yaw_deg):
+    # Overlap queries use world axes. Turn the half sizes, then put height second for the plan.
+    yaw = math.radians(yaw_deg)
+    c, s = abs(math.cos(yaw)), abs(math.sin(yaw))
+    return (c * x + s * y, z, s * x + c * y)
+
+
 def _solid_box(box):
-    """A collision box as (centre, half sizes) in plan space; the builder turns assets by quarter turns or leaves the
-    box's own turn to the engine, so the half sizes are taken through its rotation."""
-    c = _plan(box.get_world_location())
     e = box.get_scaled_box_extent()
-    yaw = math.radians(box.get_world_rotation().yaw)
-    hx = abs(math.cos(yaw)) * e.x + abs(math.sin(yaw)) * e.y
-    hy = abs(math.sin(yaw)) * e.x + abs(math.cos(yaw)) * e.y
-    return c, (hx / 100.0, e.z / 100.0, hy / 100.0)
+    return _plan(box.get_world_location()), _half_sizes(e.x / 100.0, e.y / 100.0, e.z / 100.0, box.get_world_rotation().yaw)
+
+
+def _solid_boxes(body):
+    for box in body.get_components_by_class(unreal.BoxComponent):
+        yield _solid_box(box)
+    for comp in body.get_components_by_tag(unreal.InstancedStaticMeshComponent, 'clawku_solids'):
+        for i in range(comp.get_instance_count()):
+            location, rotation, scale = _instance_transform(comp, i).to_tuple()
+            yield _plan(location), _half_sizes(scale.x * 0.5, scale.y * 0.5, scale.z * 0.5, rotation.yaw)
 
 
 def overlaps(world, bodies, shrink, limit=200):
     out, seen = [], set()
     kinds = [unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY1, unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY2]
     for aid, body in bodies.items():
-        for box in body.get_components_by_class(unreal.BoxComponent):
-            c, h = _solid_box(box)
+        for c, h in _solid_boxes(body):
             if min(h) * 2.0 <= shrink * 2.0 + 0.01:
                 continue
             half = unreal.Vector((h[0] - shrink) * 100.0, (h[2] - shrink) * 100.0, (h[1] - shrink) * 100.0)
             hit = unreal.SystemLibrary.box_overlap_actors(world, _vec(c), half, kinds, None, [body]) or []
             for other in hit:
-                deep = 0.0
-                for theirs in other.get_components_by_class(unreal.BoxComponent):
-                    oc, oh = _solid_box(theirs)
-                    share = [min(c[k] + h[k], oc[k] + oh[k]) - max(c[k] - h[k], oc[k] - oh[k]) for k in range(3)]
-                    if min(share) > 0.0:
-                        deep = max(deep, min(share))
                 who = other.get_actor_label()
                 if not who.endswith('_Collision'):
                     continue                                        # the ground and the terrain: a post may stand in them
@@ -147,6 +158,11 @@ def overlaps(world, bodies, shrink, limit=200):
                 if pair in seen or who == aid:
                     continue
                 seen.add(pair)
+                deep = 0.0
+                for oc, oh in _solid_boxes(other):
+                    share = [min(c[k] + h[k], oc[k] + oh[k]) - max(c[k] - h[k], oc[k] - oh[k]) for k in range(3)]
+                    if min(share) > 0.0:
+                        deep = max(deep, min(share))
                 out.append({'a': pair[0], 'b': pair[1], 'depth_m': round(deep, 3), 'at': _r(c, 2), 'solid': _r((h[0] * 2, h[1] * 2, h[2] * 2), 2)})
                 if len(out) >= limit:
                     return out

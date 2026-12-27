@@ -612,13 +612,32 @@ def build(spec):
         solids = plan.get('collision') or []
         if solids:
             body = _spawn(unreal.Actor, str(a.get('id', 'asset')) + '_Collision', folder)
-            for s in solids:
-                box = _add_component(body, unreal.BoxComponent.static_class())
-                centre = _turn(((s[0] + s[3]) * 0.5, (s[1] + s[4]) * 0.5, (s[2] + s[5]) * 0.5), yaw)
-                box.set_world_location_and_rotation(_vec((centre[0] + at[0], centre[1] + at[1], centre[2] + at[2])), _rotator(yaw, 0.0), False, False)
-                box.set_box_extent(unreal.Vector((s[3] - s[0]) * 50.0, (s[5] - s[2]) * 50.0, (s[4] - s[1]) * 50.0), False)
-                box.set_collision_profile_name('BlockAll')
-                counts['solids'] += 1
+            if len(solids) > 256:
+                # A town can have tens of thousands of boxes. Add them in one call.
+                comp = _add_component(body, unreal.InstancedStaticMeshComponent.static_class())
+                comp.set_static_mesh(unreal.load_asset('/Engine/BasicShapes/Cube'))
+                comp.set_collision_profile_name('BlockAll')
+                comp.set_visibility(False, False)
+                comp.set_hidden_in_game(True, False)
+                comp.set_cast_shadow(False)
+                comp.component_tags = ['clawku_solids']
+                transforms = []
+                rotation = _rotator(yaw, 0.0)
+                for s in solids:
+                    centre = _turn(((s[0] + s[3]) * 0.5, (s[1] + s[4]) * 0.5, (s[2] + s[5]) * 0.5), yaw)
+                    location = _vec((centre[0] + at[0], centre[1] + at[1], centre[2] + at[2]))
+                    scale = unreal.Vector(s[3] - s[0], s[5] - s[2], s[4] - s[1])
+                    transforms.append(unreal.Transform(location, rotation, scale))
+                comp.add_instances(transforms, False, True)
+                counts['solids'] += len(solids)
+            else:
+                for s in solids:
+                    box = _add_component(body, unreal.BoxComponent.static_class())
+                    centre = _turn(((s[0] + s[3]) * 0.5, (s[1] + s[4]) * 0.5, (s[2] + s[5]) * 0.5), yaw)
+                    box.set_world_location_and_rotation(_vec((centre[0] + at[0], centre[1] + at[1], centre[2] + at[2])), _rotator(yaw, 0.0), False, False)
+                    box.set_box_extent(unreal.Vector((s[3] - s[0]) * 50.0, (s[5] - s[2]) * 50.0, (s[4] - s[1]) * 50.0), False)
+                    box.set_collision_profile_name('BlockAll')
+                    counts['solids'] += 1
         if a.get('lights', True):
             for k, l in enumerate(plan.get('lights') or []):
                 p = _turn(l['pos'], yaw)
