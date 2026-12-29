@@ -310,13 +310,15 @@ def _input(entry):
 
 def _material_settings(settings):
     """A custom shader's settings as material properties. cast_shadow is the component's (set where parts are placed);
-    shading_model is given by name ("unlit", "default_lit", ...)."""
+    shading_model and blend_mode are given by name ("unlit", "default_lit", ...; "masked", ...)."""
     out = {}
     for key, value in settings.items():
         if key == 'cast_shadow':
             continue
         if key == 'shading_model' and isinstance(value, str):
             value = getattr(unreal.MaterialShadingModel, 'MSM_' + value.upper())
+        if key == 'blend_mode' and isinstance(value, str):
+            value = getattr(unreal.BlendMode, 'BLEND_' + value.upper())
         out[key] = value
     return out
 

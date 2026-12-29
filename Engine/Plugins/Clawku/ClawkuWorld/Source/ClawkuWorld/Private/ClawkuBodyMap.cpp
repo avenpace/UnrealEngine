@@ -154,12 +154,15 @@ FString UClawkuBodyMap::Survey(UObject* WorldContext, const FString& Base, const
 	TArray64<uint8> Blocks;
 	int32 NumBlocks = 0;
 	auto Known = [&](const FIntPoint& K, const double Z) { if (const auto* L = Seen.Find(K)) for (int32 I : *L) if (FMath::Abs(Nodes[I].At.Z - Z) < 18.) return true; return false; };
-	const float Open = 2500.f;                              // limit travel across uninterrupted wide floors
+	// With no bounds given, travel across an unbroken wide floor is limited, or a flat world would never end. Every place
+	// left out for that reason is counted: the map is then not the whole level, and says so.
+	const float Open = Within.IsEmpty() ? 2500.f : MAX_flt;
+	int32 Cut = 0;
 	auto Add = [&](const FIntPoint& K, const FVector& C, const int32 Seed, const UPrimitiveComponent* Floor, const float Before)
 	{
 		const bool bWide = Floor && FMath::Min(Floor->Bounds.BoxExtent.X, Floor->Bounds.BoxExtent.Y) > 7500.f;
 		const float Out = bWide ? Before + Cell : 0.f;
-		if (Out > Open) return;
+		if (Out > Open) { ++Cut; return; }
 		Seen.FindOrAdd(K).Add(Nodes.Num());
 		Nodes.Add({FVector3f(C.X, C.Y, C.Z), Seed, IdOf(Floor), Out});
 	};
@@ -324,7 +327,8 @@ FString UClawkuBodyMap::Survey(UObject* WorldContext, const FString& Base, const
 	TSharedRef<FJsonObject> Ready = MakeShared<FJsonObject>();
 	Ready->SetNumberField(TEXT("tried"), Tried); Ready->SetNumberField(TEXT("answered"), Answered);
 	J->SetObjectField(TEXT("ready"), Ready);
-	J->SetBoolField(TEXT("full"), Nodes.Num() < Most);
+	J->SetNumberField(TEXT("cut"), Cut);
+	J->SetBoolField(TEXT("full"), Nodes.Num() < Most && !Cut);
 	J->SetArrayField(TEXT("seeds"), JS); J->SetArrayField(TEXT("meshes"), JM); J->SetArrayField(TEXT("comps"), JC);
 	FString Text;
 	FJsonSerializer::Serialize(J, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text));
