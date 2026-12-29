@@ -191,6 +191,8 @@ def instance(folder, name, parent, scalars, colors, textures):
 # same contract as ClawkuScreenPass in the Godot fork, in this engine's language. The code lives in a local struct
 # inside one Custom node of a post-process material that runs before tone mapping; `#line 1` makes the compiler
 # count lines in the agent's code (this engine numbers the line after `#line n` as n + 1).
+# The result goes out without exposure: the engine multiplies it in itself after the material (PostProcessMaterialShaders.usf);
+# doing it here too applied the scene's exposure once more for every pass.
 PASS_HEAD = """struct ClawkuPass {
 FMaterialPixelParameters Parameters;
 float time; float2 pixel; float4 p0; float4 p1; float4 p2; float4 p3;
@@ -212,7 +214,7 @@ clawku_pass.Parameters = Parameters;
 clawku_pass.time = ClawkuTime; clawku_pass.pixel = View.ViewSizeAndInvSize.zw;
 clawku_pass.p0 = P0; clawku_pass.p1 = P1; clawku_pass.p2 = P2; clawku_pass.p3 = P3;
 float4 clawku_result = clawku_pass.screen_pass(GetViewportUV(Parameters));
-return float3(clawku_result.rgb * View.PreExposure) + 0.0 * (ClawkuColor.rgb + ClawkuDepth.rgb);"""
+return float3(clawku_result.rgb) + 0.0 * (ClawkuColor.rgb + ClawkuDepth.rgb);"""
 
 
 def make_screen_pass(folder, name, code, params=None, reuse=True):
