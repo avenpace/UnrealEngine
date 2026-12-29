@@ -22,6 +22,7 @@ from clawku_graphics_toolset import pg_materials, pg_shaders, pg_shapes, pg_soli
 ROOT = '/Game/Clawku/Procgen'
 TAG = 'clawku_procgen'
 MESH_VERSION = 3
+LENS = 2.0                 # a far form's distance is meant for a lens this long (1 / tan of half its height: 53 degrees); a longer one keeps the detail further
 IMPORT_YAW = 0.0            # turn that brings an imported model's own front to the plan's front (+Z)
 VIEWS = ('final', 'clay', 'wireframe', 'uv', 'normals', 'depth', 'albedo', 'roughness', 'lighting')
 
@@ -137,6 +138,8 @@ class _Meshes:
         shape = {k: part.get(k) for k in ('shape', 'size', 'bevel', 'segments', 'sides')}
         if part.get('shape') == 'mesh':
             shape['data'] = hashlib.sha256(json.dumps([part['vertices'], part['uv2']]).encode()).hexdigest()
+            if part.get('far'):
+                shape['far'] = hashlib.sha256(json.dumps([[LENS, f['from_m'], f['vertices'], f['normals']] for f in part['far']]).encode()).hexdigest()
         if part.get('shape') == 'solid':
             shape['tree'] = part.get('tree')
         shape['plain'] = _plain(part) is not None
@@ -167,27 +170,29 @@ class _Meshes:
             if outcome != unreal.GeometryScriptOutcomePins.SUCCESS or asset is None:
                 raise RuntimeError(f'could not create {path}')
             self.made += 1
+            # Further levels of detail in the same asset, picked by the engine for each instance by its size on screen:
+            # the part without bevels and with half the sides, or the plan's own far forms.
+            radius = 0.5 * math.sqrt(sum(float(x) ** 2 for x in part['size']))
             plain = _plain(part)
-            if plain is not None:
-                # A second level of detail in the same asset: the part without bevels, with half the sides. The
-                # engine picks it per instance by size on screen.
-                pb = pg_shapes.part(plain)
-                asset.set_num_source_models(2)
-                self.scratch.reset()
-                unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(self.scratch, _buffers(pb))
-                copy = unreal.GeometryScriptCopyMeshToAssetOptions()
-                copy.enable_recompute_normals = False
-                copy.enable_recompute_tangents = True
-                copy.emit_transaction = False
-                lod = unreal.GeometryScriptMeshWriteLOD()
-                lod.lod_index = 1
-                unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(self.scratch, asset, copy, lod)
-                # The stand-in takes over where the part is small on screen: its bounding radius seen from about
-                # 45 m (the plan's detail distance). Left to itself the engine swaps far too early, and stones
-                # a few metres from the camera lose their rounded edges.
-                radius = 0.5 * math.sqrt(sum(float(x) ** 2 for x in part['size']))
+            # The stand-in takes over where the part is small on screen: its bounding radius seen from about 45 m (the
+            # plan's detail distance). Left to itself the engine swaps far too early, and stones a few metres from
+            # the camera lose their rounded edges.
+            forms = [(plain, max(0.004, min(0.3, radius / 45.0)))] if plain is not None else []
+            forms += [({**part, **form}, LENS * radius / float(form['from_m'])) for form in part.get('far') or []]
+            if forms:
+                asset.set_num_source_models(1 + len(forms))
+                for n, (form, _) in enumerate(forms, 1):
+                    self.scratch.reset()
+                    unreal.GeometryScript_MeshEdits.append_buffers_to_mesh(self.scratch, _buffers(pg_shapes.part(form)))
+                    copy = unreal.GeometryScriptCopyMeshToAssetOptions()
+                    copy.enable_recompute_normals = False
+                    copy.enable_recompute_tangents = True
+                    copy.emit_transaction = False
+                    lod = unreal.GeometryScriptMeshWriteLOD()
+                    lod.lod_index = n
+                    unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(self.scratch, asset, copy, lod)
                 unreal.load_module('StaticMeshEditor')          # its subsystem exists only once the module is in
-                if not unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem).set_lod_screen_sizes(asset, [1.0, max(0.004, min(0.3, radius / 45.0))]):
+                if not unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem).set_lod_screen_sizes(asset, [1.0] + [size for _, size in forms]):
                     raise RuntimeError(f'could not set the stand-in distance of {path}')
                 self.lods += 1
         self.cache[key] = (asset, b.triangles)
