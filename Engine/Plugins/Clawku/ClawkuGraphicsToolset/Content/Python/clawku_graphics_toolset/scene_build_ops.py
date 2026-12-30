@@ -781,7 +781,7 @@ def _debug_post(view, far_cm):
     code = {
         'normals': ('float3 n = SceneTextureLookup(GetDefaultSceneTextureUV(Parameters, 8), 8, false).xyz; return n.xzy * 0.5 + 0.5;', []),
         'albedo': ('return SceneTextureLookup(GetDefaultSceneTextureUV(Parameters, 2), 2, false).rgb;', []),
-        'roughness': ('float r = SceneTextureLookup(GetDefaultSceneTextureUV(Parameters, 5), 5, false).r; return float3(r, r, r);', []),
+        'roughness': ('float r = SceneTextureLookup(GetDefaultSceneTextureUV(Parameters, 11), 11, false).r; return float3(r, r, r);', []),
         'depth': ('float d = SceneTextureLookup(GetDefaultSceneTextureUV(Parameters, 1), 1, false).r; float k = 1.0 - saturate(d / Far); return float3(k, k, k);',
                   [('Far', ('scalar', 'Far', far_cm))]),
     }[view]
@@ -897,6 +897,13 @@ def capture(req):
             far = float(req.get('far_m', 90.0)) * 100.0
             pps.set_editor_property('weighted_blendables', unreal.WeightedBlendables([unreal.WeightedBlendable(1.0, _debug_post(view, far))]))
             flags += [('Fog', False), ('VolumetricFog', False), ('Bloom', False)]
+        if view in ('final', 'lighting') and req.get('bounced_light', True):
+            # The engine leaves Lumen out of scene captures unless the capture itself asks for it. A game's camera has
+            # it, so a picture without it shows shade the game does not have.
+            for key, value in (('dynamic_global_illumination_method', unreal.DynamicGlobalIlluminationMethod.LUMEN),
+                               ('reflection_method', unreal.ReflectionMethod.LUMEN), ('lumen_surface_cache_resolution', 1.0)):
+                pps.set_editor_property('override_' + key, True)
+                pps.set_editor_property(key, value)
         comp.set_editor_property('post_process_settings', pps)
         comp.set_editor_property('post_process_blend_weight', 1.0)
         comp.set_editor_property('show_flag_settings', [unreal.EngineShowFlagsSetting(show_flag_name=k, enabled=v) for k, v in flags])
