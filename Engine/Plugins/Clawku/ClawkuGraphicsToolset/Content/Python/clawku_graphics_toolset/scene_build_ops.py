@@ -671,6 +671,11 @@ def build(spec):
     t = time.time()
     unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True)
     timing['save_s'] = round(time.time() - t, 2)
+    # What is looked at from here on is the level as saved, freshly loaded: straight after a build the first picture was
+    # not settled, and once its towers were stained dark and red (2026-12-30; the cause of the stains was not found).
+    t = time.time()
+    unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(level)
+    timing['reload_s'] = round(time.time() - t, 2)
     uv = meshes.uv
     if uv['scale_max'] == 0.0:
         uv['scale_min'] = 0.0
@@ -775,6 +780,7 @@ def _imports(items, folder, notes, counts):
 
 
 # ------------------------------------------------------------------ pictures
+SETTLE_DRAWS = 128          # at most, for one picture
 _cap = {'rt': None, 'size': None, 'actor': None, 'pp': {}}
 
 
@@ -921,14 +927,34 @@ def capture(req):
                 comp.show_only_component(c)
             shown = len(only)
         unreal.AutomationLibrary.finish_loading_before_screenshot()
-        if _cap.get('sky_for') != world.get_path_name():
+        this_world = str(world)                                    # with its address: the same level loaded again is another world, without a sky
+        if _cap.get('sky_for') != this_world:
             unreal.SystemLibrary.execute_console_command(world, 'r.SkylightRecapture')      # a freshly loaded level has none
             _shadow_method(world)
-            _cap['sky_for'] = world.get_path_name()
+            _cap['sky_for'] = this_world
         t0 = time.time()
         passes = max(1, min(int(req.get('passes', 16 if view in ('final', 'lighting', 'clay') else 2)), 64))
         for _ in range(passes):
             comp.capture_scene()
+        # Bounced light gathers over many draws, and flickers by a level or two for ever. So the picture is settled when the
+        # mean of none of its nine areas moves any more: noise is gone from a mean, a stain that fades is not.
+        settled, drawn, drift = None, passes, None
+        if view in ('final', 'lighting') and req.get('bounced_light', True):
+            def areas():
+                sums = [0.0] * 9
+                for y in range(12):
+                    for x in range(18):
+                        c = unreal.RenderingLibrary.read_render_target_pixel(world, _cap['rt'], int((x + 0.5) * w / 18), int((y + 0.5) * h / 12))
+                        sums[y // 4 * 3 + x // 6] += (c.r + c.g + c.b) / 72.0
+                return sums
+            last, settled = areas(), False
+            while drawn < SETTLE_DRAWS and not settled:
+                for _ in range(8):
+                    comp.capture_scene()
+                drawn += 8
+                now = areas()
+                drift = round(max(abs(a - b) for a, b in zip(last, now)), 2)
+                settled, last = drift < 1.5, now
         timing = None
         frames = int(req.get('perf_frames', 0))
         t1 = time.time()
@@ -952,7 +978,7 @@ def capture(req):
             timing = {'what': 'one offscreen capture, drawn and read back (not a game frame)', 'frames': len(samples),
                       'median_ms': round(samples[len(samples) // 2], 2), 'min_ms': round(samples[0], 2), 'max_ms': round(samples[-1], 2)}
         return {'out': out, 'view': view, 'isolate': isolate, 'isolated_components': shown, 'method': _method(), 'width': w, 'height': h,
-                'engine': unreal.SystemLibrary.get_engine_version(), 'adapter': 'SceneCapture2D offscreen', 'passes': passes,
+                'engine': unreal.SystemLibrary.get_engine_version(), 'adapter': 'SceneCapture2D offscreen', 'passes': drawn, 'settled': settled, 'drift': drift,
                 'camera': {'location': [loc.x, loc.y, loc.z], 'rotation': [rot.roll, rot.pitch, rot.yaw]},
                 'wall_seconds': round(warm_ms / 1000.0, 2), 'timing': timing, 'export_ms': round((time.time() - t1) * 1000.0, 1)}
     finally:
