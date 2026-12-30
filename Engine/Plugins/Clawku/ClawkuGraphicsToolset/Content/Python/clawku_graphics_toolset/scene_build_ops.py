@@ -481,21 +481,23 @@ def _lighting(rig, folder, base, scene_name, notes, passes=None, counts=None):
     put('bloom_threshold', float(glow.get('threshold', 1.0)) if glow.get('intensity') else -1.0)
     put('ambient_occlusion_intensity', 0.6 if rig.get('ssao') else 0.0)
     put('vignette_intensity', 0.0)
-    blend = []
+    blend, drawn = [], 0
     for i, d in enumerate(passes or []):
         pass_name = ''.join(c if c.isalnum() else '_' for c in str(d.get('name', f'pass_{i}')))
         try:
-            m, _made = pg_materials.make_screen_pass(f'{ROOT}/Materials', f'M_PgPass_{pass_name}', str(d.get('hlsl', '')), d.get('params'))
+            made, _new = pg_materials.make_screen_pass(f'{ROOT}/Materials', f'M_PgPass_{pass_name}', str(d.get('hlsl', '')), d.get('params'))
         except pg_materials.CompileError as e:
             line, message = pg_materials.read_error(e.errors)
             notes.append(f"Screen pass '{pass_name}' left out: line {line}: {message}")
             continue
-        EAL.save_asset(m.get_path_name().split('.')[0])
-        blend.append(unreal.WeightedBlendable(1.0, m))
+        for m in made:
+            EAL.save_asset(m.get_path_name().split('.')[0])
+            blend.append(unreal.WeightedBlendable(1.0, m))
+        drawn += 1
     if blend:
         s.set_editor_property('weighted_blendables', unreal.WeightedBlendables(blend))
     if counts is not None:
-        counts['screen_passes'] = len(blend)
+        counts['screen_passes'] = drawn
     grade = rig.get('grade') or {}
     if grade:
         sat, con, gain = float(grade.get('saturation', 1.0)), float(grade.get('contrast', 1.0)), float(grade.get('brightness', 1.0))
@@ -1110,11 +1112,11 @@ class SceneBuildTools(unreal.ToolsetDefinition):
                 scene_depth_m(uv) and view_position(uv), and read pixel, time and p0..p3.
         """
         try:
-            material, _made = pg_materials.make_screen_pass(f'{ROOT}/Materials', 'M_PgPassCheck', code)
+            made, _new = pg_materials.make_screen_pass(f'{ROOT}/Materials', 'M_PgPassCheck', code)
         except pg_materials.CompileError as e:
             line, message = pg_materials.read_error(e.errors)
             return json.dumps({'ok': False, 'line': line, 'message': message, 'errors': e.errors})
-        return json.dumps({'ok': True, 'material': material.get_path_name().split('.')[0]})
+        return json.dumps({'ok': True, 'material': made[-1].get_path_name().split('.')[0]})
 
     @toolset_registry.tool_call(mode=unreal.ToolAccessMode.WRITE)
     @staticmethod

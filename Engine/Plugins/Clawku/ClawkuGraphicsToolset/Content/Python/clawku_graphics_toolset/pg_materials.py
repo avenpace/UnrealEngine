@@ -75,6 +75,9 @@ def _node(material, kind, x, y):
     elif what == 'scene_texture':
         n = MEL.create_material_expression(material, unreal.MaterialExpressionSceneTexture, x, y)
         n.set_editor_property('scene_texture_id', kind[1])
+    elif what == 'user_texture':
+        n = MEL.create_material_expression(material, unreal.MaterialExpressionUserSceneTexture, x, y)
+        n.set_editor_property('user_scene_texture', kind[1])
     else:
         raise ValueError(f"unknown input kind '{what}'")
     return n
@@ -109,8 +112,8 @@ def make_material(folder, name, code, inputs, returns, extra_outputs, wiring, se
     if unreal.EditorAssetLibrary.does_asset_exist(path):
         unreal.EditorAssetLibrary.delete_asset(path)
     material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(path.rsplit('/', 1)[1], folder, unreal.Material, unreal.MaterialFactoryNew())
-    for key, value in settings.items():
-        material.set_editor_property(key, value)
+    for key, value in settings.items():          # a pair stays plain numbers until here: an engine struct prints with its address, and the name's digest must not change
+        material.set_editor_property(key, unreal.IntPoint(*value) if isinstance(value, tuple) else value)
     custom = MEL.create_material_expression(material, unreal.MaterialExpressionCustom, -400, 0)
     custom.set_editor_property('code', code)
     custom.set_editor_property('output_type', OUT_TYPES[returns])
@@ -207,19 +210,46 @@ float3 world_ray(float2 u) { return normalize(world_direction(float3((u.x * 2.0 
 float3 world_position(float2 u) { return camera_position() + world_direction(view_position(u)); }
 #line 0
 """
+# A pass may keep its heavy, soft part in `float4 coarse_pass(float2 uv)`: it is drawn first into a texture of half the
+# width and height (where `pixel` is one of that texture's own pixels), and `coarse(uv)` gives it back at full size: the
+# four nearest coarse pixels, those at another distance from the camera counting for little. As in the Godot fork.
+COARSE_NONE = "float4 coarse(float2 u) { return float4(0.0, 0.0, 0.0, 0.0); }\n"
+COARSE_READ = """float4 coarse(float2 u) {
+float2 size = GetSceneTextureViewSize(PPI_UserSceneTexture0).xy;
+float2 pos = u * size - 0.5; float2 base = floor(pos); float2 f = pos - base;
+float d = min(scene_depth_m(u), 1000000.0);
+float4 sum = float4(0.0, 0.0, 0.0, 0.0); float weights = 0.0;
+for (int i = 0; i < 4; i++) {
+float2 o = float2(float(i & 1), float(i >> 1));
+float2 q = (clamp(base + o, float2(0.0, 0.0), size - 1.0) + 0.5) / size;
+float w = (o.x < 0.5 ? 1.0 - f.x : f.x) * (o.y < 0.5 ? 1.0 - f.y : f.y) / (0.02 + abs(min(scene_depth_m(q), 1000000.0) - d) / max(d, 0.001));
+float4 t = SceneTextureLookup(ViewportUVToSceneTextureUV(q, PPI_UserSceneTexture0), PPI_UserSceneTexture0, false);
+sum += float4(t.rgb * View.OneOverPreExposure, t.a) * w; weights += w;
+}
+return sum / weights;
+}
+"""
 PASS_TAIL = """
 };
 ClawkuPass clawku_pass;
 clawku_pass.Parameters = Parameters;
-clawku_pass.time = ClawkuTime; clawku_pass.pixel = View.ViewSizeAndInvSize.zw;
+clawku_pass.time = ClawkuTime; clawku_pass.pixel = View.ViewSizeAndInvSize.zw$scale;
 clawku_pass.p0 = P0; clawku_pass.p1 = P1; clawku_pass.p2 = P2; clawku_pass.p3 = P3;
-float4 clawku_result = clawku_pass.screen_pass(GetViewportUV(Parameters));
+float4 clawku_result = clawku_pass.$pass(GetViewportUV(Parameters));
+Kept = clawku_result.a;
 return float3(clawku_result.rgb) + 0.0 * (ClawkuColor.rgb + ClawkuDepth.rgb);"""
 
 
+def has_coarse(code):
+    """Does the code define coarse_pass (outside comments)?"""
+    import re
+    return re.search(r'\bcoarse_pass\s*\([^)]*\)\s*\{', re.sub(r'//[^\n]*|/\*.*?\*/', ' ', code, flags=re.S)) is not None
+
+
 def make_screen_pass(folder, name, code, params=None, reuse=True):
-    """A post-process material from the agent's `float4 screen_pass(float2 uv)`. Returns (material, created); raises
-    CompileError with the compiler's messages (lines counted in the agent's code)."""
+    """Post-process materials from the agent's `float4 screen_pass(float2 uv)`: one, or two in drawing order when the code
+    has a coarse_pass. Returns (materials, created); raises CompileError with the compiler's messages (lines counted in
+    the agent's code)."""
     values = [list(v) for v in (params or [])][:4]
     values += [[0.0, 0.0, 0.0, 0.0]] * (4 - len(values))
     inputs = [('ClawkuColor', ('scene_texture', unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0)),
@@ -227,7 +257,22 @@ def make_screen_pass(folder, name, code, params=None, reuse=True):
               ('ClawkuTime', 'Time')]
     inputs += [(f'P{i}', ('vector4', f'P{i}', values[i])) for i in range(4)]
     settings = {'material_domain': unreal.MaterialDomain.MD_POST_PROCESS, 'blendable_location': PASS_LOCATION}
-    return make_material(folder, name, PASS_HEAD + code + PASS_TAIL, inputs, 'float3', [], {'': 'EmissiveColor'}, settings, reuse)
+    line = '#line 0\n'
+    head = PASS_HEAD[:PASS_HEAD.rindex(line)]
+    tail = lambda fn, scale: PASS_TAIL.replace('$pass', fn).replace('$scale', scale)
+    if not has_coarse(code):
+        text = head + COARSE_NONE + line + code + tail('screen_pass', '')
+        m, made = make_material(folder, name, text, inputs, 'float3', [('Kept', 'float1')], {'': 'EmissiveColor'}, settings, reuse)
+        return [m], made
+    # Each pass writes its own texture: two passes in one scene must not read each other's.
+    texture = 'ClawkuCoarse_' + digest(name, code, values)
+    small = {**settings, 'user_scene_texture': texture, 'user_texture_divisor': (2, 2), 'blendable_output_alpha': True}
+    first, made_first = make_material(folder, name + '_coarse', head + COARSE_NONE + line + code + tail('coarse_pass', ' * 2.0'), inputs, 'float3',
+                                      [('Kept', 'float1')], {'': 'EmissiveColor', 'Kept': 'Opacity'}, small, reuse)
+    text = head + COARSE_READ + line + code + tail('screen_pass', '').replace('ClawkuDepth.rgb)', 'ClawkuDepth.rgb + ClawkuCoarseTex.rgb)')
+    m, made = make_material(folder, name, text, inputs + [('ClawkuCoarseTex', ('user_texture', texture))], 'float3', [('Kept', 'float1')],
+                            {'': 'EmissiveColor'}, settings, reuse)
+    return [first, m], made or made_first
 
 
 def _pass_location():
