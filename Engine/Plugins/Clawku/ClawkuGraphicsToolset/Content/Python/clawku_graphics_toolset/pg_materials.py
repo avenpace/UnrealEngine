@@ -20,6 +20,7 @@ PROPERTIES = {
     'EmissiveColor': unreal.MaterialProperty.MP_EMISSIVE_COLOR, 'Normal': unreal.MaterialProperty.MP_NORMAL,
     'AmbientOcclusion': unreal.MaterialProperty.MP_AMBIENT_OCCLUSION, 'Opacity': unreal.MaterialProperty.MP_OPACITY,
     'OpacityMask': unreal.MaterialProperty.MP_OPACITY_MASK, 'WorldPositionOffset': unreal.MaterialProperty.MP_WORLD_POSITION_OFFSET,
+    'SubsurfaceColor': unreal.MaterialProperty.MP_SUBSURFACE_COLOR,
 }
 # Built-in inputs a Custom node can be fed: name -> expression class.
 SOURCES = {
