@@ -992,36 +992,55 @@ def capture(req):
         _actors().destroy_actor(actor)
 
 
+def _ready_to_touch():
+    """A freshly loaded level's large batches of solids are not there for traces until the engine has finished loading:
+    a body walked through every tree of a valley whose trees stop it in play (2026-12-31)."""
+    unreal.AutomationLibrary.finish_loading_before_screenshot()
+
+
 def walk(req):
     """Sweep a standing body (a capsule 0.3 m wide, 1.6 m tall) through the level's collision: how far it gets, what
     stops it, and whether there is floor under it all the way. Physics queries only; nothing is drawn."""
     level = req.get('scene')
     if level and _world().get_path_name().split('.')[0] != level:
         unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(level)
+    _ready_to_touch()
     world = _world()
     start, yaw = [float(x) for x in req['start']], math.radians(float(req.get('yaw', 0.0)))
     wanted = float(req.get('seconds', 6.0)) * float(req.get('speed', 3.2))
     forward = (-math.sin(yaw), 0.0, -math.cos(yaw))
-    feet = start[1] if start[1] > 0.0 else 0.0
-    centre = lambda dist: (start[0] + forward[0] * dist, 0.95 + 0.05, start[2] + forward[2] * dist)
-    hit = unreal.SystemLibrary.capsule_trace_single(world, _vec(centre(0.0)), _vec(centre(wanted)), 30.0, 80.0, unreal.TraceTypeQuery.TRACE_TYPE_QUERY1,
-                                                    False, [], unreal.DrawDebugTrace.NONE, True)
-    moved, blocker = wanted, None
-    if hit is not None:
-        h = hit.to_tuple()
-        d = {k: v for k, v in zip(('blocking_hit', 'initial_overlap', 'time', 'distance'), h[:4])}
-        moved = float(d['distance']) / 100.0
-        comp = next((x for x in h if isinstance(x, unreal.PrimitiveComponent)), None)
-        owner = comp.get_owner() if comp else None
-        blocker = (owner.get_actor_label() if owner else '?')
-    floor, steps = 0, max(1, int(moved))
-    for i in range(steps + 1):
-        c = centre(min(moved, float(i)))
-        if unreal.SystemLibrary.line_trace_single(world, _vec((c[0], 1.0, c[2])), _vec((c[0], -3.0, c[2])), unreal.TraceTypeQuery.TRACE_TYPE_QUERY1,
-                                                  False, [], unreal.DrawDebugTrace.NONE, True) is not None:
-            floor += 1
-    return {'wanted_m': round(wanted, 2), 'moved_m': round(moved, 2), 'blocked': blocker is not None, 'blocked_by': blocker,
-            'floor_checks': steps + 1, 'floor_found': floor, 'fell': floor < steps + 1, 'method': 'capsule sweep on the level collision'}
+    trace = lambda a, b: unreal.SystemLibrary.line_trace_single(world, _vec(a), _vec(b), unreal.TraceTypeQuery.TRACE_TYPE_QUERY1, False, [], unreal.DrawDebugTrace.NONE, True)
+
+    def ground(x, z, feet):
+        """The height of what lies under a foot that may step up 0.5 m or down 3 m; None over a hole."""
+        hit = trace((x, feet + 0.5, z), (x, feet - 3.0, z))
+        return None if hit is None else hit.to_tuple()[5].z / 100.0
+
+    # Step by step on the ground it finds: one sweep at a fixed height went under every hill (2026-12-31).
+    step, moved, blocker, floor, checks = 0.25, 0.0, None, 0, 0
+    feet = start[1]
+    here = ground(start[0], start[2], feet)
+    feet = feet if here is None else here
+    while moved < wanted - 1e-6 and blocker is None:
+        go = min(step, wanted - moved)
+        a = (start[0] + forward[0] * moved, start[2] + forward[2] * moved)
+        b = (start[0] + forward[0] * (moved + go), start[2] + forward[2] * (moved + go))
+        there = ground(b[0], b[1], feet)
+        checks += 1
+        floor += there is not None
+        nxt = feet if there is None else there
+        hit = unreal.SystemLibrary.capsule_trace_single(world, _vec((a[0], feet + 0.95, a[1])), _vec((b[0], nxt + 0.95, b[1])), 30.0, 80.0, unreal.TraceTypeQuery.TRACE_TYPE_QUERY1,
+                                                        False, [], unreal.DrawDebugTrace.NONE, True)
+        if hit is not None:
+            h = hit.to_tuple()
+            moved += min(go, max(0.0, float(h[3]) / 100.0))
+            comp = next((x for x in h if isinstance(x, unreal.PrimitiveComponent)), None)
+            owner = comp.get_owner() if comp else None
+            blocker = (owner.get_actor_label() if owner else '?')
+            break
+        moved, feet = moved + go, nxt
+    return {'wanted_m': round(wanted, 2), 'moved_m': round(moved, 2), 'blocked': blocker is not None, 'blocked_by': blocker, 'ended_at': [round(feet, 2)],
+            'floor_checks': checks, 'floor_found': floor, 'fell': floor < checks, 'method': 'capsule steps on the level collision, following the ground'}
 
 
 def gate(req):
@@ -1035,6 +1054,7 @@ def gate(req):
     level = req.get('scene')
     if level and _world().get_path_name().split('.')[0] != level:
         unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(level)
+    _ready_to_touch()
     out = scene_gate.run(req, _world(), _actors().get_all_level_actors())
     out['scene'] = level
     return out
