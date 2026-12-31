@@ -603,7 +603,8 @@ def build(spec):
                 comp.set_cull_distances(0, int(float(lod.get('medium_end_m', 150.0)) * 100))
             elif tier == 2:
                 comp.set_cull_distances(0, int(float(lod.get('small_end_m', 60.0)) * 100))
-                comp.set_cast_shadow(False)
+                if not part.get('shadow'):
+                    comp.set_cast_shadow(False)
             transforms = []
             for r in mine:
                 p = _turn((r[1], r[2], r[3]), yaw)
