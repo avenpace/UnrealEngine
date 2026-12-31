@@ -455,6 +455,9 @@ def _lighting(rig, folder, base, scene_name, notes, passes=None, counts=None):
         lc.set_cast_shadows(bool(shadows and d.get('shadows', True)))
         lc.set_editor_property('light_source_angle', float(d.get('softness_deg', 1.0)))
         lc.set_editor_property('atmosphere_sun_light', False)
+        # Past this distance the engine leaves large things out of the sun's shadow maps (200 m unless told): towers half
+        # a kilometre off threw the shadow of their caps only. A rig's own distance is taken when it asks for more.
+        lc.set_dynamic_shadow_distance_movable_light(100.0 * max(200.0, float(d.get('shadow_distance_m', 0.0))))
         count += 1
     fog = rig.get('fog') or {}
     if float(fog.get('density', 0.0)) > 0.0:
